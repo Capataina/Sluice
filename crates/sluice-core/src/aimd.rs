@@ -30,21 +30,41 @@ pub fn redact_proxy_url(raw: &str) -> String {
     raw.to_string()
 }
 
-/// Canonical per-(origin, proxy_endpoint) congestion control key (credentials redacted).
+fn fnv1a_proxy_id(raw: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Canonical per-(origin, proxy_endpoint) congestion control key.
+///
+/// `proxy` stores the credential-redacted display string for telemetry/errors, while
+/// `proxy_id` hashes the full raw proxy URL so credential-distinguished rotating/sticky
+/// gateway sessions (`user-s1@gate` vs `user-s2@gate`) keep independent AIMD lanes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct LaneKey {
     pub origin: String,
     pub proxy: String,
+    #[serde(skip_serializing)]
+    proxy_id: u64,
 }
 
 impl LaneKey {
     pub fn new(origin: impl Into<String>, proxy: Option<&str>) -> Self {
-        Self {
-            origin: origin.into(),
-            proxy: proxy
-                .filter(|s| !s.is_empty())
-                .map(redact_proxy_url)
-                .unwrap_or_else(|| "direct".to_string()),
+        match proxy.filter(|s| !s.is_empty()) {
+            Some(raw) => Self {
+                origin: origin.into(),
+                proxy: redact_proxy_url(raw),
+                proxy_id: fnv1a_proxy_id(raw),
+            },
+            None => Self {
+                origin: origin.into(),
+                proxy: "direct".to_string(),
+                proxy_id: 0,
+            },
         }
     }
 }
@@ -65,6 +85,7 @@ pub struct AimdLaneState {
     pub count_429: u64,
     pub count_503: u64,
     pub tarpit_backoffs: u64,
+    pub soft_blocks: u64,
 }
 
 impl AimdLaneState {
@@ -80,6 +101,7 @@ impl AimdLaneState {
             count_429: 0,
             count_503: 0,
             tarpit_backoffs: 0,
+            soft_blocks: 0,
         }
     }
 
@@ -128,11 +150,25 @@ impl AimdLaneState {
         now: Instant,
         cfg: &AimdConfig,
     ) -> Duration {
+        self.on_rate_limit_with_soft_block(status, retry_after, false, now, cfg)
+    }
+
+    pub fn on_rate_limit_with_soft_block(
+        &mut self,
+        status: u16,
+        retry_after: Option<Duration>,
+        also_soft_block: bool,
+        now: Instant,
+        cfg: &AimdConfig,
+    ) -> Duration {
         if status == 429 {
             self.count_429 += 1;
             self.consecutive_429_streak = self.consecutive_429_streak.saturating_add(1);
         } else if status == 503 {
             self.count_503 += 1;
+        }
+        if also_soft_block {
+            self.soft_blocks += 1;
         }
         self.multiplicative_decrease(cfg);
 
@@ -145,6 +181,38 @@ impl AimdLaneState {
         let shift = self.consecutive_429_streak.saturating_sub(1).min(3);
         let mult = 1u32 << shift;
         let cd = base_cd.saturating_mul(mult).min(max_cd);
+
+        let until = now + cd;
+        self.cooldown_until = Some(match self.cooldown_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+        cd
+    }
+
+    /// Records a transport-level WAF soft-block (e.g. `cf-mitigated: challenge` on `200`/`403`),
+    /// applying multiplicative decrease + bounded cooldown strictly to this `(origin, proxy)` lane
+    /// while keeping observed HTTP status counters in algebraic parity with global metrics.
+    pub fn on_soft_block(
+        &mut self,
+        status: u16,
+        cooldown_override: Option<Duration>,
+        now: Instant,
+        cfg: &AimdConfig,
+    ) -> Duration {
+        if (200..300).contains(&status) {
+            self.count_2xx += 1;
+        }
+        self.soft_blocks += 1;
+        self.consecutive_429_streak = self.consecutive_429_streak.saturating_add(1);
+        self.multiplicative_decrease(cfg);
+
+        let max_cd = Duration::from_secs(cfg.max_retry_after_secs);
+        let base_cd = cooldown_override
+            .unwrap_or_else(|| Duration::from_millis(cfg.default_retry_after_ms))
+            .min(max_cd);
+        let shift = self.consecutive_429_streak.saturating_sub(1).min(3);
+        let cd = base_cd.saturating_mul(1u32 << shift).min(max_cd);
 
         let until = now + cd;
         self.cooldown_until = Some(match self.cooldown_until {
@@ -203,6 +271,7 @@ pub struct LaneSnapshot {
     pub count_429: u64,
     pub count_503: u64,
     pub tarpit_backoffs: u64,
+    pub soft_blocks: u64,
 }
 
 struct LaneInner {
@@ -304,8 +373,8 @@ impl AimdController {
         )
     }
 
-    /// Acquires a concurrency permit for `key`, respecting `cwnd` and any active `Retry-After`
-    /// cooldown while aborting promptly when `cancel` fires.
+    /// Acquires a concurrency permit for `key`, respecting `cwnd`, any active `Retry-After`
+    /// cooldown, and optional `max_queue_wait_ms` fail-fast cap while aborting promptly on `cancel`.
     ///
     /// INVARIANT: `notified` is registered and enabled BEFORE inspecting `lane.inner` so a
     /// concurrent permit release (`notify_waiters()`) between lock release and await can
@@ -316,6 +385,8 @@ impl AimdController {
         cancel: &CancellationToken,
     ) -> Result<LanePermit, SluiceError> {
         let lane = self.get_or_create_lane(&key);
+        let started = Instant::now();
+        let max_wait = self.config.max_queue_wait_ms.map(Duration::from_millis);
 
         loop {
             if cancel.is_cancelled() {
@@ -332,12 +403,30 @@ impl AimdController {
                 inner.last_touched = now;
                 let cd = inner.state.cooldown_remaining(now);
                 if !cd.is_zero() {
+                    if let Some(cap) = max_wait
+                        && (cd > cap || started.elapsed().saturating_add(cd) > cap)
+                    {
+                        return Err(SluiceError::LaneCooldown {
+                            origin: key.origin.clone(),
+                            proxy: key.proxy.clone(),
+                            retry_after_ms: cd.as_millis() as u64,
+                        });
+                    }
                     inner.queued += 1;
                     WaitAction::Cooldown(cd)
                 } else if inner.inflight < inner.state.cwnd {
                     inner.inflight += 1;
                     WaitAction::Granted
                 } else {
+                    if let Some(cap) = max_wait
+                        && started.elapsed() >= cap
+                    {
+                        return Err(SluiceError::LaneCooldown {
+                            origin: key.origin.clone(),
+                            proxy: key.proxy.clone(),
+                            retry_after_ms: cap.as_millis() as u64,
+                        });
+                    }
                     inner.queued += 1;
                     WaitAction::WaitSlot
                 }
@@ -360,14 +449,65 @@ impl AimdController {
                 }
                 WaitAction::WaitSlot => {
                     let _guard = QueueGuard { lane: &lane };
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(SluiceError::Aborted),
-                        _ = notified => {}
+                    if let Some(cap) = max_wait {
+                        let remaining = cap.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            return Err(SluiceError::LaneCooldown {
+                                origin: key.origin.clone(),
+                                proxy: key.proxy.clone(),
+                                retry_after_ms: cap.as_millis() as u64,
+                            });
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(SluiceError::Aborted),
+                            _ = tokio::time::sleep(remaining) => {
+                                return Err(SluiceError::LaneCooldown {
+                                    origin: key.origin.clone(),
+                                    proxy: key.proxy.clone(),
+                                    retry_after_ms: cap.as_millis() as u64,
+                                });
+                            }
+                            _ = notified => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(SluiceError::Aborted),
+                            _ = notified => {}
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// Returns `(origin_ready, origin_penalty)` for Origin-Aware P2C proxy selection.
+    ///
+    /// A proxy cooling down on `origin` (due to `429`, `503`, or WAF soft-block) returns
+    /// `origin_ready = false` with a steep penalty so new sessions / sessionless requests
+    /// automatically route around per-site blocks without avoiding that proxy on healthy sites.
+    pub fn lane_routing_penalty(&self, origin: &str, proxy_url: &str, now: Instant) -> (bool, f64) {
+        let key = LaneKey::new(origin, Some(proxy_url));
+        let Some(lane) = self.lanes.get(&key) else {
+            return (true, 0.0);
+        };
+        let inner = lane.value().inner.lock();
+        let cd = inner.state.cooldown_remaining(now);
+        if !cd.is_zero() {
+            return (false, 500_000.0 + cd.as_millis() as f64);
+        }
+        let cwnd_deficit = self
+            .config
+            .initial_concurrency_per_lane
+            .saturating_sub(inner.state.cwnd) as f64;
+        let streak_pen = (inner.state.consecutive_429_streak as f64) * 200.0;
+        let ttfb_pen = inner.state.ewma_ttfb_ms.unwrap_or(0.0) * 0.25;
+        let soft_pen = (inner.state.soft_blocks.min(10) as f64) * 100.0;
+        (
+            true,
+            cwnd_deficit * 150.0 + streak_pen + soft_pen + ttfb_pen,
+        )
     }
 
     pub fn record_success(&self, key: &LaneKey, status: u16, origin_ttfb_ms: f64) -> (bool, usize) {
@@ -387,6 +527,7 @@ impl AimdController {
         key: &LaneKey,
         status: u16,
         retry_after_header: Option<&str>,
+        also_soft_block: bool,
     ) -> (Duration, usize) {
         let lane = self.get_or_create_lane(key);
         let retry_after = retry_after_header.and_then(|h| {
@@ -395,9 +536,32 @@ impl AimdController {
         let (cd, new_cwnd) = {
             let mut inner = lane.inner.lock();
             inner.last_touched = Instant::now();
-            let cd = inner
-                .state
-                .on_rate_limit(status, retry_after, Instant::now(), &self.config);
+            let cd = inner.state.on_rate_limit_with_soft_block(
+                status,
+                retry_after,
+                also_soft_block,
+                Instant::now(),
+                &self.config,
+            );
+            (cd, inner.state.cwnd)
+        };
+        (cd, new_cwnd)
+    }
+
+    pub fn record_soft_block(
+        &self,
+        key: &LaneKey,
+        status: u16,
+        cooldown_override: Option<Duration>,
+    ) -> (Duration, usize) {
+        let lane = self.get_or_create_lane(key);
+        let (cd, new_cwnd) = {
+            let mut inner = lane.inner.lock();
+            inner.last_touched = Instant::now();
+            let cd =
+                inner
+                    .state
+                    .on_soft_block(status, cooldown_override, Instant::now(), &self.config);
             (cd, inner.state.cwnd)
         };
         (cd, new_cwnd)
@@ -422,6 +586,7 @@ impl AimdController {
                     count_429: inner.state.count_429,
                     count_503: inner.state.count_503,
                     tarpit_backoffs: inner.state.tarpit_backoffs,
+                    soft_blocks: inner.state.soft_blocks,
                 }
             })
             .collect();
@@ -559,7 +724,7 @@ mod tests {
     async fn abort_cancels_queued_cooldown_waiter_promptly() {
         let ctrl = AimdController::new(AimdConfig::default());
         let key = LaneKey::new("https://shop-a.test", Some("http://proxy-1"));
-        ctrl.record_rate_limit(&key, 429, Some("30"));
+        ctrl.record_rate_limit(&key, 429, Some("30"), false);
 
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
@@ -584,7 +749,7 @@ mod tests {
         let hot = LaneKey::new("https://shop-a.test", Some("http://proxy-1"));
         let healthy = LaneKey::new("https://shop-b.test", Some("http://proxy-1"));
 
-        ctrl.record_rate_limit(&hot, 429, Some("10"));
+        ctrl.record_rate_limit(&hot, 429, Some("10"), false);
 
         let cancel = CancellationToken::new();
         let t0 = Instant::now();

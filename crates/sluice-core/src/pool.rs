@@ -16,6 +16,9 @@ pub struct ShardKey {
     pub session_generation: u64,
     pub ignore_tls_errors: bool,
     pub use_http2: bool,
+    /// When true (`ProxyMode::Rotating` on sessionless traffic), disables cross-request idle
+    /// connection reuse so rotating residential proxy gateways issue a fresh exit IP per request.
+    pub rotating_ephemeral: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -178,11 +181,22 @@ impl<T: Clone> ShardedTlsPool<T> {
     /// Surgically drains all shards belonging to a retired `session_scope` without
     /// disturbing sibling sessions. Returns the number of removed shards.
     pub fn evict_session(&self, session_scope: &str) -> usize {
+        self.evict_matching(|k| k.session_scope == session_scope)
+    }
+
+    /// Surgically drains only shards matching `(session_scope, session_generation)`.
+    pub fn evict_session_generation(&self, session_scope: &str, generation: u64) -> usize {
+        self.evict_matching(|k| {
+            k.session_scope == session_scope && k.session_generation == generation
+        })
+    }
+
+    fn evict_matching(&self, predicate: impl Fn(&ShardKey) -> bool) -> usize {
         let mut inner = self.shared.inner.lock();
         let keys: Vec<ShardKey> = inner
             .entries
             .keys()
-            .filter(|k| k.session_scope == session_scope)
+            .filter(|k| predicate(k))
             .cloned()
             .collect();
         let mut removed_count = 0;
@@ -231,6 +245,7 @@ mod tests {
             session_generation: 1,
             ignore_tls_errors: false,
             use_http2: true,
+            rotating_ephemeral: false,
         }
     }
 

@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import readline from 'node:readline';
 
 import { Configuration, HttpCrawler, ProxyConfiguration, Session, SessionPool } from '@crawlee/http';
-import { SluiceHttpClient } from 'sluice-http';
+import { SluiceHttpClient } from '@capataina/sluice';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 interface SimManifest {

@@ -9,6 +9,6 @@
     "@crawlee/impit-client": "^4.0.0",
     "impit": "^0.14.9",
     "tough-cookie": "^6.1.0",
-    "sluice-http": "workspace:*"
+    "@capataina/sluice": "workspace:*"
   }
 }

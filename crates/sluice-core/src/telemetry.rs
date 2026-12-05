@@ -30,6 +30,8 @@ pub struct MetricsSnapshot {
     pub status_429: u64,
     pub status_503: u64,
     pub tarpit_backoffs: u64,
+    pub soft_blocks: u64,
+    pub coherence_warnings: u64,
     pub proxy_errors: u64,
     pub aborted_total: u64,
     pub active_sessions: usize,
@@ -87,6 +89,8 @@ pub struct TelemetryHub {
     status_429: AtomicU64,
     status_503: AtomicU64,
     tarpit_backoffs: AtomicU64,
+    soft_blocks: AtomicU64,
+    coherence_warnings: AtomicU64,
     proxy_errors: AtomicU64,
     aborted_total: AtomicU64,
     dropped_trace_events: AtomicU64,
@@ -147,6 +151,8 @@ impl TelemetryHub {
             status_429: AtomicU64::new(0),
             status_503: AtomicU64::new(0),
             tarpit_backoffs: AtomicU64::new(0),
+            soft_blocks: AtomicU64::new(0),
+            coherence_warnings: AtomicU64::new(0),
             proxy_errors: AtomicU64::new(0),
             aborted_total: AtomicU64::new(0),
             dropped_trace_events: AtomicU64::new(0),
@@ -191,6 +197,14 @@ impl TelemetryHub {
 
     pub fn record_proxy_error(&self) {
         self.proxy_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_soft_block(&self) {
+        self.soft_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_coherence_warning(&self) {
+        self.coherence_warnings.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_aborted(&self) {
@@ -293,6 +307,8 @@ impl TelemetryHub {
             status_429: self.status_429.load(Ordering::Relaxed),
             status_503: self.status_503.load(Ordering::Relaxed),
             tarpit_backoffs: self.tarpit_backoffs.load(Ordering::Relaxed),
+            soft_blocks: self.soft_blocks.load(Ordering::Relaxed),
+            coherence_warnings: self.coherence_warnings.load(Ordering::Relaxed),
             proxy_errors: self.proxy_errors.load(Ordering::Relaxed),
             aborted_total: self.aborted_total.load(Ordering::Relaxed),
             active_sessions,

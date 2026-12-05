@@ -9,7 +9,7 @@
     "@crawlee/http": "^4.0.0",
     "@crawlee/impit-client": "^4.0.0",
     "tough-cookie": "^6.1.0",
-    "sluice-http": "workspace:*"
+    "@capataina/sluice": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

@@ -7,7 +7,7 @@ import { BaseHttpClient, ResponseWithUrl } from '@crawlee/http-client';
 import { ImpitHttpClient } from '@crawlee/impit-client';
 import { Impit } from 'impit';
 import { CookieJar } from 'tough-cookie';
-import { SluiceHttpClient } from 'sluice-http';
+import { SluiceHttpClient } from '@capataina/sluice';
 
 /**
  * Exact replica of apify/crawlee PR #4570 (`1200bb92b`): identical to published

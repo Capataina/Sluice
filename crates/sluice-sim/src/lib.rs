@@ -1,3 +1,4 @@
+pub mod h2_fingerprint;
 pub mod ja4;
 pub mod origin_farm;
 pub mod proxy_farm;
@@ -18,7 +19,8 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 pub use origin_farm::{
-    FaultScenario, Ja4DriftViolation, OriginFarm, OriginInfo, OriginScenarioConfig, OriginStats,
+    FaultScenario, H2DriftViolation, Ja4DriftViolation, OriginFarm, OriginInfo,
+    OriginScenarioConfig, OriginStats,
 };
 pub use proxy_farm::{ProxyFarm, ProxyInfo, ProxyStats};
 pub use socks5_farm::{Socks5Info, Socks5Proxy};
@@ -54,6 +56,7 @@ pub struct SimManifest {
     pub proxies: Vec<ProxyInfo>,
     pub socks5_proxy: Socks5Info,
     pub origins: Vec<OriginInfo>,
+    pub goaway_url: String,
     pub ca_cert_pem: String,
 }
 
@@ -70,6 +73,10 @@ pub struct SimStats {
     pub ja4_drift_violations: usize,
     pub ja4_drift_samples: Vec<Ja4DriftViolation>,
     pub distinct_ja4_hashes: Vec<String>,
+    pub h2_drift_violations: usize,
+    pub h2_drift_samples: Vec<H2DriftViolation>,
+    pub distinct_h2_fingerprints: Vec<String>,
+    pub goaway_drops_injected: u64,
     pub per_origin: Vec<OriginStats>,
     pub per_proxy: Vec<ProxyStats>,
 }
@@ -151,6 +158,7 @@ impl Simulator {
             proxies: self.proxy_farm.proxies.clone(),
             socks5_proxy: self.socks5_proxy.info.clone(),
             origins: self.origin_farm.origins.clone(),
+            goaway_url: self.origin_farm.goaway_url.clone(),
             ca_cert_pem: self.origin_farm.ca_cert_pem.clone(),
         }
     }
@@ -182,6 +190,7 @@ fn build_stats(proxy_farm: &ProxyFarm, origin_farm: &OriginFarm) -> SimStats {
     let per_origin = origin_farm.origin_stats();
     let per_proxy = proxy_farm.stats();
     let violations = origin_farm.auditor().violations();
+    let h2_violations = origin_farm.auditor().h2_violations();
 
     let tls_handshakes_total = per_origin.iter().map(|o| o.tls_handshakes).sum();
     let connect_tunnels_total = proxy_farm.total_connect_tunnels();
@@ -216,6 +225,10 @@ fn build_stats(proxy_farm: &ProxyFarm, origin_farm: &OriginFarm) -> SimStats {
         ja4_drift_violations: violations.len(),
         ja4_drift_samples: violations,
         distinct_ja4_hashes: origin_farm.auditor().distinct_ja4_hashes(),
+        h2_drift_violations: h2_violations.len(),
+        h2_drift_samples: h2_violations,
+        distinct_h2_fingerprints: origin_farm.auditor().distinct_h2_fingerprints(),
+        goaway_drops_injected: origin_farm.goaway_drops(),
         per_origin,
         per_proxy,
     }
@@ -238,6 +251,7 @@ async fn handle_admin(
                 proxies: proxy_farm.proxies.clone(),
                 socks5_proxy: socks5_proxy.info.clone(),
                 origins: origin_farm.origins.clone(),
+                goaway_url: origin_farm.goaway_url.clone(),
                 ca_cert_pem: origin_farm.ca_cert_pem.clone(),
             };
             Ok(json_response(StatusCode::OK, &manifest))

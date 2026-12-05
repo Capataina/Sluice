@@ -5,7 +5,9 @@ import type { CustomFetchOptions } from '@crawlee/http-client';
 import { BaseHttpClient, ResponseWithUrl } from '@crawlee/http-client';
 import type { SendRequestOptions } from '@crawlee/types';
 
+import { decodeNativeError, SluiceTransportError } from './errors.js';
 import { SessionLifecycleWatcher } from './lifecycle.js';
+import { buildNativeEngineConfig } from './native-config.js';
 import { SluiceTerminalBoard } from './terminal.js';
 import type {
     MetricsSnapshot,
@@ -25,6 +27,8 @@ interface NativeStreamResponseHandle {
     sessionId: string;
     tlsProfile: string;
     proxyUrl?: string | null;
+    softBlockRule?: string | null;
+    sessionRetired: boolean;
     timings: RequestTimings;
     takeStream(): NativeStreamHandle | null;
 }
@@ -56,6 +60,8 @@ interface NativeClientHandle {
         sessionId: string;
         tlsProfile: string;
         proxyUrl?: string | null;
+        softBlockRule?: string | null;
+        sessionRetired: boolean;
         timings: RequestTimings;
     }>;
     sendStream(req: NativeRequestPayload): Promise<NativeStreamResponseHandle>;
@@ -70,6 +76,7 @@ const nativeModule = require('../native/index.cjs') as NativeBindingModule;
 
 interface RequestContextScope {
     sessionId?: string;
+    session?: SendRequestOptions['session'];
     timeoutMillis?: number;
 }
 
@@ -96,40 +103,14 @@ export class SluiceHttpClient extends BaseHttpClient {
     constructor(options?: SluiceHttpClientOptions) {
         super({ logger: options?.logger });
 
-        const nativeConfig: Record<string, unknown> = {};
-        if (options?.maxPoolMemoryMb !== undefined) {
-            nativeConfig.maxPoolMemoryMb = options.maxPoolMemoryMb;
-        }
-        if (options?.estimatedShardMemoryKb !== undefined) {
-            nativeConfig.estimatedShardMemoryKb = options.estimatedShardMemoryKb;
-        }
-        if (options?.poolIdleTimeoutSecs !== undefined) {
-            nativeConfig.poolIdleTimeoutSecs = options.poolIdleTimeoutSecs;
-        }
-        if (options?.defaultTlsProfile !== undefined) {
-            nativeConfig.defaultTlsProfile = options.defaultTlsProfile;
-        }
-        if (options?.useHttp2 !== undefined) {
-            nativeConfig.useHttp2 = options.useHttp2;
-        }
-        if (options?.ignoreTlsErrors !== undefined) {
-            nativeConfig.ignoreTlsErrors = options.ignoreTlsErrors;
-        }
-        if (options?.extraCaPem !== undefined) {
-            nativeConfig.extraCaPem = options.extraCaPem;
-        }
-        if (options?.traceFile !== undefined) {
-            nativeConfig.traceFile = options.traceFile;
-        }
-        if (options?.traceIntervalMs !== undefined) {
-            nativeConfig.traceIntervalMs = options.traceIntervalMs;
-        }
-        if (options?.aimd !== undefined) {
-            nativeConfig.aimd = { ...options.aimd };
-        }
+        const nativeConfig = buildNativeEngineConfig(options);
 
         this.#streaming = options?.streaming ?? true;
-        this.#native = new nativeModule.SluiceNativeClient(nativeConfig);
+        try {
+            this.#native = new nativeModule.SluiceNativeClient(nativeConfig);
+        } catch (err) {
+            throw decodeNativeError(err);
+        }
         this.#lifecycle = new SessionLifecycleWatcher((sid) => {
             this.#native.retireSession(sid);
         });
@@ -160,6 +141,7 @@ export class SluiceHttpClient extends BaseHttpClient {
         return this.#contextStore.run(
             {
                 sessionId: session?.id,
+                session,
                 timeoutMillis: options?.timeoutMillis,
             },
             () => super.sendRequest(initialRequest, options),
@@ -171,9 +153,7 @@ export class SluiceHttpClient extends BaseHttpClient {
         const signal = options?.signal ?? request.signal;
 
         if (signal?.aborted) {
-            const err = new Error('The operation was aborted');
-            err.name = 'AbortError';
-            throw err;
+            throw new SluiceTransportError('ABORTED', 'The operation was aborted');
         }
 
         const headers: Array<{ name: string; value: string }> = [];
@@ -233,6 +213,9 @@ export class SluiceHttpClient extends BaseHttpClient {
             if (this.#streaming) {
                 const streamResp = await this.#native.sendStream(payload);
                 this.#lastTimings = streamResp.timings;
+                if (streamResp.sessionRetired) {
+                    scope?.session?.retire();
+                }
 
                 const respHeaders = new Headers();
                 for (const { name, value } of streamResp.headers) {
@@ -274,7 +257,7 @@ export class SluiceHttpClient extends BaseHttpClient {
                             }
                         } catch (err) {
                             signal?.removeEventListener('abort', onStreamAbort);
-                            controller.error(err);
+                            controller.error(decodeNativeError(err));
                         }
                     },
                     cancel() {
@@ -292,6 +275,9 @@ export class SluiceHttpClient extends BaseHttpClient {
 
             const nativeResp = await this.#native.send(payload);
             this.#lastTimings = nativeResp.timings;
+            if (nativeResp.sessionRetired) {
+                scope?.session?.retire();
+            }
 
             const respHeaders = new Headers();
             for (const { name, value } of nativeResp.headers) {
@@ -314,12 +300,10 @@ export class SluiceHttpClient extends BaseHttpClient {
                 url: nativeResp.finalUrl || request.url,
             });
         } catch (err) {
-            if (signal?.aborted || (err instanceof Error && err.message.includes('AbortError'))) {
-                const abortErr = new Error('The operation was aborted');
-                abortErr.name = 'AbortError';
-                throw abortErr;
+            if (signal?.aborted) {
+                throw new SluiceTransportError('ABORTED', 'The operation was aborted');
             }
-            throw err;
+            throw decodeNativeError(err);
         } finally {
             if (signal && onAbort) {
                 signal.removeEventListener('abort', onAbort);

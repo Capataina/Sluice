@@ -157,8 +157,14 @@ export function renderTerminalFrame(
         }
     }
 
+    const extraCounters = [
+        snap.softBlocks > 0 ? `soft=${snap.softBlocks}` : '',
+        snap.coherenceWarnings > 0 ? `hdr_warn=${snap.coherenceWarnings}` : '',
+    ]
+        .filter(Boolean)
+        .join(' ');
     const footer = truncate(
-        `  reqs=${snap.requestsTotal} warm=${snap.warmHits} cold=${snap.coldHandshakes} 429s=${snap.status429} origin_p95=${snap.originTtfbP95Ms.toFixed(1)}ms`,
+        `  reqs=${snap.requestsTotal} warm=${snap.warmHits} cold=${snap.coldHandshakes} 429s=${snap.status429}${extraCounters ? ` ${extraCounters}` : ''} origin_p95=${snap.originTtfbP95Ms.toFixed(1)}ms`,
         width,
     );
     lines.push(c(ANSI.dim, rule));

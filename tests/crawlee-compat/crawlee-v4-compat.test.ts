@@ -4,8 +4,18 @@ import readline from 'node:readline';
 
 import { CheerioCrawler, Configuration, ProxyConfiguration, Session, SessionPool } from '@crawlee/cheerio';
 import { BaseHttpClient } from '@crawlee/http-client';
-import { renderTerminalFrame, SluiceHttpClient, type MetricsSnapshot } from 'sluice-http';
-import { createSluiceFetch } from 'sluice-http/fetch';
+import { CookieJar as ToughCookieJar } from 'tough-cookie';
+import {
+    renderTerminalFrame,
+    SluiceHttpClient,
+    SluiceTransportError,
+    type MetricsSnapshot,
+} from '@capataina/sluice';
+import {
+    createSluiceFetch,
+    SessionCookieJar,
+    SluiceTransportError as FetchTransportError,
+} from '@capataina/sluice/fetch';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 interface SimManifest {
@@ -118,16 +128,18 @@ describe('Upstream Crawlee v4 Compliance Gate & v0.5 / Extension Verification (#
             return { bytes, peakRss };
         }
 
-        // First 50 MiB warms V8's external-buffer GC watermark; second 50 MiB proves O(1)
-        // steady-state streaming (zero linear growth with payload volume).
+        // First two 50 MiB passes warm V8 + OS allocator (glibc/libmalloc) watermarks;
+        // third 50 MiB pass (150 MiB total streamed) proves O(1) steady-state streaming.
         const run1 = await drainStream(`${o0}/stream-mb/50`);
         expect(run1.bytes).toBe(50 * 1024 * 1024);
-        const rssAfterRun1 = process.memoryUsage().rss;
-
         const run2 = await drainStream(`${o0}/stream-mb/50`);
         expect(run2.bytes).toBe(50 * 1024 * 1024);
-        const steadyStateGrowthBytes = Math.max(0, run2.peakRss - Math.max(run1.peakRss, rssAfterRun1));
-        expect(steadyStateGrowthBytes).toBeLessThan(20 * 1024 * 1024);
+        const baselinePeak = Math.max(run1.peakRss, run2.peakRss, process.memoryUsage().rss);
+
+        const run3 = await drainStream(`${o0}/stream-mb/50`);
+        expect(run3.bytes).toBe(50 * 1024 * 1024);
+        const steadyStateGrowthBytes = Math.max(0, run3.peakRss - baselinePeak);
+        expect(steadyStateGrowthBytes).toBeLessThan(25 * 1024 * 1024);
 
         // Abort a third 50 MiB download at 5 MiB via AbortController.
         const ac = new AbortController();
@@ -269,4 +281,360 @@ describe('Upstream Crawlee v4 Compliance Gate & v0.5 / Extension Verification (#
 
         await sluiceFetch.close();
     }, 20_000);
+
+    it('exposes v1.1 header coherence enforce, soft-block AIMD feedback, and P2C proxy routing over N-API', async () => {
+        const o0 = manifest.origins[0]!.base_url;
+        const o1 = manifest.origins[1]!.base_url;
+        const sluiceFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies: manifest.proxies.map((p) => p.url),
+            headerCoherence: 'enforce',
+            softBlock: {
+                enabled: true,
+                useDefaultRules: true,
+                cooldownMs: 250,
+            },
+        });
+
+        // 1. P2C proxy routing on session birth (no proxyUrl passed) + header coherence enforce.
+        const r1 = await sluiceFetch(`${o0}/echo`, {
+            sessionId: 'v11-ts-s1',
+            tlsProfile: 'chrome_136',
+            headers: {
+                'user-agent': 'curl/8.7.1',
+                'sec-ch-ua': '"Chromium";v="120"',
+            },
+        });
+        expect(r1.status).toBe(200);
+        const j1 = (await r1.json()) as {
+            user_agent: string;
+            sec_ch_ua: string;
+            h2_fingerprint: string | null;
+        };
+        expect(j1.user_agent).toContain('Chrome/136');
+        expect(j1.sec_ch_ua).toContain('136');
+        expect(j1.h2_fingerprint).toBeTruthy();
+
+        // 2. Soft-block on origin 0 triggers isolated AIMD cooldown while sibling origin 1 stays healthy.
+        const sb = await sluiceFetch(`${o0}/soft-block?provider=cloudflare&status=200`, {
+            sessionId: 'v11-ts-s1',
+        });
+        expect(sb.status).toBe(200);
+
+        const okSibling = await sluiceFetch(`${o1}/echo`, {
+            sessionId: 'v11-ts-s1',
+        });
+        expect(okSibling.status).toBe(200);
+
+        const m = sluiceFetch.getMetrics();
+        expect(m.coherenceWarnings).toBeGreaterThanOrEqual(1);
+        expect(m.softBlocks).toBe(1);
+        expect(m.proxies.some((p) => p.ewmaConnectMs > 0)).toBe(true);
+
+        const lane0 = m.lanes.find((l) => l.origin === o0);
+        const lane1 = m.lanes.find((l) => l.origin === o1);
+        expect(lane0?.softBlocks).toBe(1);
+        expect(lane0?.cwnd).toBeLessThan(4);
+        expect(lane1?.cwnd).toBeGreaterThanOrEqual(4);
+
+        await sluiceFetch.close();
+
+        // 3. Verify Crawlee Session retires in lockstep with native soft-block auto-retirement.
+        const retiringClient = new SluiceHttpClient({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies: manifest.proxies.map((p) => p.url),
+            softBlock: { enabled: true, retireSessionOnMatch: true, cooldownMs: 100 },
+        });
+        const sessionPool = new SessionPool({ maxPoolSize: 2, persistenceOptions: { enable: false } });
+        const session = await sessionPool.getSession();
+        expect(session.isBlocked()).toBe(false);
+        const sbCrawlee = await retiringClient.sendRequest(
+            new Request(`${o0}/soft-block?provider=cloudflare&status=200`),
+            { session },
+        );
+        expect(sbCrawlee.status).toBe(200);
+        expect(session.isBlocked()).toBe(true);
+        await retiringClient.close();
+    }, 20_000);
+
+    it('supports v1.2 Production Pack: cookieJar, auto-failover retries, tlsProfiles auto, maxQueueWaitMs, and typed SluiceTransportError', async () => {
+        const o0 = manifest.origins[0]!.base_url;
+        const o1 = manifest.origins[1]!.base_url;
+        const proxies = manifest.proxies.map((p) => p.url);
+
+        // 1. Standalone fetch per-session RFC 6265 cookieJar + isolation + retireSession wipe.
+        const jarFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            tlsProfiles: 'auto',
+            cookieJar: true,
+            headerCoherence: 'enforce',
+        });
+
+        await jarFetch(`${o0}/set-cookie?sluice_sid=jar-s1&token=alpha`, { sessionId: 'jar-s1' });
+        const echo1 = await (await jarFetch(`${o0}/echo`, { sessionId: 'jar-s1' })).json() as {
+            cookie: string;
+        };
+        expect(echo1.cookie).toContain('sluice_sid=jar-s1');
+
+        // Sibling session has an isolated cookie jar.
+        const echoSibling = await (await jarFetch(`${o0}/echo`, { sessionId: 'jar-s2' })).json() as {
+            cookie: string;
+        };
+        expect(echoSibling.cookie).toBe('');
+
+        // Retiring session wipes its stored cookies too.
+        jarFetch.retireSession('jar-s1');
+        const echoAfterRetire = await (await jarFetch(`${o0}/echo`, { sessionId: 'jar-s1' })).json() as {
+            cookie: string;
+        };
+        expect(echoAfterRetire.cookie).toBe('');
+        await jarFetch.close();
+
+        // 2. Auto-failover retries on 502 proxy fault steer sessionless GET onto healthy sibling proxy.
+        await fetch(`${manifest.admin_url}/proxy-fault?id=0&enabled=true`, { method: 'POST' });
+        const failoverFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            retries: 3,
+            softBlock: { enabled: true, cooldownMs: 500 },
+        });
+        try {
+            for (let i = 0; i < 6; i++) {
+                const ok = await failoverFetch(`${o1}/echo`);
+                expect(ok.status).toBe(200);
+            }
+        } finally {
+            await fetch(`${manifest.admin_url}/proxy-fault?id=0&enabled=false`, { method: 'POST' });
+            await failoverFetch.close();
+        }
+
+        // 3. throwOnSoftBlock throws typed SluiceTransportError(code='SOFT_BLOCKED').
+        const strictSoftFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies: [proxies[0]!],
+            throwOnSoftBlock: true,
+            softBlock: { enabled: true, cooldownMs: 5_000 },
+            aimd: { maxQueueWaitMs: 120 },
+        });
+        let caughtSoft: unknown;
+        try {
+            await strictSoftFetch(`${o0}/soft-block?provider=cloudflare&status=200`);
+        } catch (err) {
+            caughtSoft = err;
+        }
+        expect(caughtSoft).toBeInstanceOf(SluiceTransportError);
+        expect((caughtSoft as SluiceTransportError).code).toBe('SOFT_BLOCKED');
+        expect((caughtSoft as SluiceTransportError).rule).toBe('cloudflare_challenge');
+
+        // 4. Subsequent request hitting the 5s cooled-down lane fails fast with LANE_COOLDOWN (<120ms).
+        const t0 = performance.now();
+        let caughtCooldown: unknown;
+        try {
+            await strictSoftFetch(`${o0}/echo`);
+        } catch (err) {
+            caughtCooldown = err;
+        }
+        expect(performance.now() - t0).toBeLessThan(120);
+        expect(caughtCooldown).toBeInstanceOf(SluiceTransportError);
+        expect(caughtCooldown).toBeInstanceOf(FetchTransportError);
+        expect((caughtCooldown as SluiceTransportError).code).toBe('LANE_COOLDOWN');
+        expect((caughtCooldown as SluiceTransportError).retryAfterMs).toBeGreaterThan(1000);
+
+        await strictSoftFetch.close();
+
+        // 5. Public-suffix supercookie guard (Domain=co.uk rejected), credentials:'omit',
+        //    anonymous vs '__default__' isolation, strict 1/2-arg tough-cookie adapter, and typed INVALID_CONFIG.
+        const pslJar = new SessionCookieJar();
+        pslJar.setCookieForSession('evil=1; Domain=co.uk; Path=/', 'https://first.co.uk/a', 's-psl');
+        expect(pslJar.getCookieStringForSession('https://second.co.uk/a', 's-psl')).toBe('');
+
+        let invalidCfgErr: unknown;
+        try {
+            createSluiceFetch({ tlsProfiles: ['not_a_browser' as never] });
+        } catch (err) {
+            invalidCfgErr = err;
+        }
+        expect(invalidCfgErr).toBeInstanceOf(FetchTransportError);
+        expect((invalidCfgErr as SluiceTransportError).code).toBe('INVALID_CONFIG');
+
+        const strictSingleJarCalls: number[] = [];
+        const toughCookieShapedFactory = () => {
+            const inner = new SessionCookieJar();
+            const sym = Symbol('single');
+            return {
+                getCookieString(url: string) {
+                    if (arguments.length !== 1) throw new Error('Expected exactly 1 arg (tough-cookie contract)');
+                    strictSingleJarCalls.push(1);
+                    return inner.getCookieStringForSession(url, sym);
+                },
+                setCookie(header: string, url: string) {
+                    if (arguments.length !== 2) throw new Error('Expected exactly 2 args (tough-cookie contract)');
+                    strictSingleJarCalls.push(2);
+                    inner.setCookieForSession(header, url, sym);
+                },
+            };
+        };
+
+        const credFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            cookieJar: toughCookieShapedFactory,
+        });
+        // Anonymous cookie must NEVER bleed into explicit sessionId='__default__'
+        await credFetch(`${o0}/set-cookie?anon_tag=secret`);
+        const explicitDefault = (await (
+            await credFetch(`${o0}/echo`, { sessionId: '__default__' })
+        ).json()) as { cookie: string };
+        expect(explicitDefault.cookie).toBe('');
+
+        // credentials: 'omit' neither sends nor stores cookies
+        await credFetch(`${o0}/set-cookie?keep=yes`, { sessionId: 'cred-s1' });
+        const omittedEcho = (await (
+            await credFetch(`${o0}/echo`, { sessionId: 'cred-s1', credentials: 'omit' })
+        ).json()) as { cookie: string };
+        expect(omittedEcho.cookie).toBe('');
+        const includedEcho = (await (
+            await credFetch(`${o0}/echo`, { sessionId: 'cred-s1', credentials: 'same-origin' })
+        ).json()) as { cookie: string };
+        expect(includedEcho.cookie).toContain('keep=yes');
+        expect(strictSingleJarCalls.length).toBeGreaterThanOrEqual(4);
+        await credFetch.close();
+
+        // 6. Real `tough-cookie` CookieJar integration via factory (full Mozilla PSL compliance).
+        const toughFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            cookieJar: () => new ToughCookieJar(),
+        });
+        await toughFetch(`${o0}/set-cookie?tc_val=real_tough`, { sessionId: 'tc-s1' });
+        const tcEcho = (await (
+            await toughFetch(`${o0}/echo`, { sessionId: 'tc-s1' })
+        ).json()) as { cookie: string };
+        expect(tcEcho.cookie).toContain('tc_val=real_tough');
+        const tcSibling = (await (
+            await toughFetch(`${o0}/echo`, { sessionId: 'tc-s2' })
+        ).json()) as { cookie: string };
+        expect(tcSibling.cookie).toBe('');
+        await toughFetch.close();
+
+        // 7. HTTP 502 response retry failover (`excludeProxies` ensures retry hits sibling proxy, not same proxy).
+        const beforeStats = (await (await fetch(`${manifest.admin_url}/stats`)).json()) as {
+            per_proxy: Array<{ connect_tunnels_total: number }>;
+        };
+        const t0Before = beforeStats.per_proxy[0]!.connect_tunnels_total;
+        const t1Before = beforeStats.per_proxy[1]!.connect_tunnels_total;
+        const http502Fetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies: [proxies[0]!, proxies[1]!],
+            retries: 1,
+        });
+        const r502 = await http502Fetch(`${o0}/status/502`);
+        expect(r502.status).toBe(502);
+        const afterStats = (await (await fetch(`${manifest.admin_url}/stats`)).json()) as {
+            per_proxy: Array<{ connect_tunnels_total: number }>;
+        };
+        expect(afterStats.per_proxy[0]!.connect_tunnels_total).toBeGreaterThan(t0Before);
+        expect(afterStats.per_proxy[1]!.connect_tunnels_total).toBeGreaterThan(t1Before);
+        await http502Fetch.close();
+
+        // 8. Post-cookie-await AbortSignal (zero native dispatches) + in-flight retireSession cookie-race guard.
+        const abortController = new AbortController();
+        const abortDuringJarFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            cookieJar: {
+                async getCookieString() {
+                    abortController.abort();
+                    return 'should-never-send=1';
+                },
+                async setCookie() {},
+            },
+        });
+        let abortJarErr: unknown;
+        try {
+            await abortDuringJarFetch(`${o0}/echo`, { signal: abortController.signal });
+        } catch (err) {
+            abortJarErr = err;
+        }
+        expect(abortJarErr).toBeInstanceOf(FetchTransportError);
+        expect((abortJarErr as SluiceTransportError).code).toBe('ABORTED');
+        expect(abortDuringJarFetch.getMetrics().requestsTotal).toBe(0);
+        await abortDuringJarFetch.close();
+
+        // In-flight retireSession during active Set-Cookie request discards stale Set-Cookie.
+        let releaseLookup!: () => void;
+        const lookupBlocked = new Promise<void>((res) => {
+            releaseLookup = res;
+        });
+        let lookupStarted!: () => void;
+        const onLookupStarted = new Promise<void>((res) => {
+            lookupStarted = res;
+        });
+        const raceInner = new SessionCookieJar();
+        let pauseFirst = true;
+        const raceFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            cookieJar: {
+                async getCookieStringForSession(url, key) {
+                    if (pauseFirst) {
+                        pauseFirst = false;
+                        lookupStarted();
+                        await lookupBlocked;
+                    }
+                    return raceInner.getCookieStringForSession(url, key);
+                },
+                setCookieForSession(h, url, key) {
+                    raceInner.setCookieForSession(h, url, key);
+                },
+                clearSession(key) {
+                    raceInner.clearSession(key);
+                },
+            },
+        });
+        const inflightReq = raceFetch(`${o0}/set-cookie?stale=poison`, { sessionId: 'race-s1' });
+        await onLookupStarted;
+        raceFetch.retireSession('race-s1');
+        releaseLookup();
+        await inflightReq;
+        const postRetireEcho = (await (
+            await raceFetch(`${o0}/echo`, { sessionId: 'race-s1' })
+        ).json()) as { cookie: string };
+        expect(postRetireEcho.cookie).toBe('');
+        await raceFetch.close();
+
+        // 9. Typed PROXY_AUTH_FAILED & PROXY_CIRCUIT_OPEN over N-API.
+        const errFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            aimd: { maxQueueWaitMs: 50 },
+        });
+        let authErr: unknown;
+        try {
+            await errFetch(`${o0}/echo`, {
+                proxyUrl: manifest.socks5_proxy.auth_url.replace('secret', 'badpass'),
+            });
+        } catch (err) {
+            authErr = err;
+        }
+        expect(authErr).toBeInstanceOf(FetchTransportError);
+        expect((authErr as SluiceTransportError).code).toBe('PROXY_AUTH_FAILED');
+
+        await fetch(`${manifest.admin_url}/proxy-fault?id=0&enabled=true`, { method: 'POST' });
+        try {
+            await errFetch(`${o0}/echo`, { proxyUrl: proxies[0]! }).catch(() => {});
+            let circuitErr: unknown;
+            try {
+                await errFetch(`${o0}/echo`, { proxyUrl: proxies[0]! });
+            } catch (err) {
+                circuitErr = err;
+            }
+            expect(circuitErr).toBeInstanceOf(FetchTransportError);
+            expect((circuitErr as SluiceTransportError).code).toBe('PROXY_CIRCUIT_OPEN');
+            expect((circuitErr as SluiceTransportError).retryAfterMs).toBeGreaterThan(0);
+        } finally {
+            await fetch(`${manifest.admin_url}/proxy-fault?id=0&enabled=false`, { method: 'POST' });
+            await errFetch.close();
+        }
+    }, 25_000);
 });

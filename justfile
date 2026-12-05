@@ -1,4 +1,4 @@
-set shell := ["zsh", "-cu"]
+set shell := ["bash", "-cu"]
 
 default:
     @just --list
@@ -31,17 +31,26 @@ lint:
 bench-quick: build
     node benchmarks/run.mjs --scale quick --repeats 1
 
-# Standard £0 multi-proxy 20-domain benchmark (2,000 reqs/scenario x 4 scenarios)
+# Standard £0 multi-proxy 20-domain 3-repeat benchmark (matches README medians)
 bench: build
-    node benchmarks/run.mjs --scale standard --repeats 1
+    node benchmarks/run.mjs --scale standard --repeats 3
 
 # Full 10k-request benchmark comparison
 bench-full: build
     node benchmarks/run.mjs --scale full --repeats 1
 
-# Validate committed v1.0 research bundle schema & parity
+# Opt-in live internet TLS JA4 + HTTP/2 Akamai fingerprint parity check (requires internet)
+verify-live: build
+    node scripts/verify-live.mjs
+
+# Validate committed v1.0/v1.1 research bundle schema & parity
 verify-bundle:
     node results/schema/validate-bundle.mjs results/v1.0-research-bundle.json
+
+# Build reproducible vector figures and compile paper/sluice.pdf via Tectonic
+paper:
+    uv run paper/generate_figures.py
+    tectonic paper/sluice.tex
 
 # Launch local 4-panel trace & benchmark viewer (prints free-port URL + PID)
 view:

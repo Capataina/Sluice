@@ -1,7 +1,7 @@
 {
-  "name": "sluice-http",
+  "name": "@capataina/sluice",
   "version": "1.0.0",
-  "description": "Adaptive TLS-Pool & Session-Coherent Proxy Multiplexer — drop-in native Rust transport for Crawlee v4",
+  "description": "Adaptive Session-Coherent TLS Pool & Congestion-Controlled Proxy Multiplexer — native Rust BoringSSL fetch() and Crawlee v4 transport",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -19,6 +19,41 @@
     "dist",
     "native"
   ],
+  "keywords": [
+    "scraping",
+    "crawlee",
+    "fetch",
+    "tls",
+    "ja4",
+    "boringssl",
+    "http2",
+    "proxy",
+    "aimd",
+    "napi-rs"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Capataina/Sluice.git",
+    "directory": "packages/sluice-http"
+  },
+  "homepage": "https://github.com/Capataina/Sluice#readme",
+  "bugs": {
+    "url": "https://github.com/Capataina/Sluice/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "napi": {
+    "binaryName": "sluice-napi",
+    "packageName": "@capataina/sluice",
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
   "scripts": {
     "build:native": "napi build --platform --release --manifest-path ../../crates/sluice-napi/Cargo.toml --output-dir ./native --js index.cjs --dts index.d.ts",
     "build:ts": "tsc -p tsconfig.json",

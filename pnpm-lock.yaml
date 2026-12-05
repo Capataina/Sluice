@@ -13,6 +13,9 @@ importers:
       '@apify/datastructures':
         specifier: ^3.0.1
         version: 3.0.1
+      '@capataina/sluice':
+        specifier: workspace:*
+        version: link:../packages/sluice-http
       '@crawlee/http':
         specifier: ^4.0.0
         version: 4.0.0
@@ -25,9 +28,6 @@ importers:
       impit:
         specifier: ^0.14.9
         version: 0.14.9
-      sluice-http:
-        specifier: workspace:*
-        version: link:../packages/sluice-http
       tough-cookie:
         specifier: ^6.1.0
         version: 6.1.0
@@ -52,6 +52,9 @@ importers:
 
   tests/crawlee-compat:
     dependencies:
+      '@capataina/sluice':
+        specifier: workspace:*
+        version: link:../../packages/sluice-http
       '@crawlee/cheerio':
         specifier: ^4.0.0
         version: 4.0.0
@@ -61,9 +64,6 @@ importers:
       '@crawlee/http-client':
         specifier: ^4.0.0
         version: 4.0.0
-      sluice-http:
-        specifier: workspace:*
-        version: link:../../packages/sluice-http
       tough-cookie:
         specifier: ^6.1.0
         version: 6.1.0
@@ -80,15 +80,15 @@ importers:
 
   tests/integration:
     dependencies:
+      '@capataina/sluice':
+        specifier: workspace:*
+        version: link:../../packages/sluice-http
       '@crawlee/http':
         specifier: ^4.0.0
         version: 4.0.0
       '@crawlee/impit-client':
         specifier: ^4.0.0
         version: 4.0.0
-      sluice-http:
-        specifier: workspace:*
-        version: link:../../packages/sluice-http
       tough-cookie:
         specifier: ^6.1.0
         version: 6.1.0

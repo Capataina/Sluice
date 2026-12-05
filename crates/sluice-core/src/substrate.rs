@@ -27,6 +27,9 @@ pub struct TransportRequest {
     pub body: Option<Bytes>,
     pub session_id: Option<String>,
     pub proxy_url: Option<String>,
+    /// Optional proxy URLs (raw or redacted) to exclude during Origin-Aware P2C selection
+    /// on failover retry attempts so a returned HTTP 502/soft-block tries a fresh proxy.
+    pub exclude_proxies: Vec<String>,
     pub tls_profile_hint: Option<String>,
     pub ignore_tls_errors: Option<bool>,
     pub timeout_ms: Option<u64>,
@@ -42,6 +45,8 @@ pub struct TransportResponse {
     pub tls_profile: String,
     pub proxy_url: Option<String>,
     pub timings: RequestTimings,
+    pub soft_block_rule: Option<String>,
+    pub session_retired: bool,
 }
 
 /// Response head + bounded backpressured body channel (`<=8` chunks in flight)
@@ -55,6 +60,8 @@ pub struct StreamingTransportResponse {
     pub tls_profile: String,
     pub proxy_url: Option<String>,
     pub timings: RequestTimings,
+    pub soft_block_rule: Option<String>,
+    pub session_retired: bool,
     pub chunks: mpsc::Receiver<Result<Bytes, SluiceError>>,
     pub cancel: CancellationToken,
 }
@@ -71,11 +78,12 @@ pub struct WreqShardHandle {
 impl WreqShardHandle {
     pub fn build(key: &ShardKey, config: &EngineConfig) -> Result<Self, SluiceError> {
         let tracker = Arc::new(ShardConnectTracker::default());
+        let max_idle = if key.rotating_ephemeral { 0 } else { 16 };
         let mut builder = Client::builder()
             .emulation(key.tls_profile.to_wreq_emulation())
             .redirect(redirect::Policy::none())
             .pool_idle_timeout(Duration::from_secs(config.pool_idle_timeout_secs))
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(max_idle)
             .connector_layer(TimingConnectorLayer::new(Arc::clone(&tracker)));
 
         if !key.use_http2 {
@@ -188,7 +196,7 @@ impl WreqShardHandle {
                     return Ok((response, t_start, headers_us, cold_setup_us));
                 }
                 Err(err) => {
-                    let msg = err.to_string().to_ascii_lowercase();
+                    let msg = collect_error_chain(&err).to_ascii_lowercase();
                     let is_h2_rollover = msg.contains("goaway")
                         || msg.contains("refused_stream")
                         || msg.contains("connection closed before message completed");
@@ -202,10 +210,17 @@ impl WreqShardHandle {
         unreachable!("loop returns on final attempt")
     }
 
-    pub async fn execute(
+    /// Executes a buffered request, invoking `on_head` as soon as response headers arrive
+    /// so AIMD backoff, soft-block classification, and optional session retirement apply
+    /// immediately even if the response body later stalls or resets.
+    pub async fn execute_with_head_hook<T, F>(
         &self,
         req: &TransportRequest,
-    ) -> Result<(u16, Vec<(String, String)>, Bytes, String, RequestTimings), SluiceError> {
+        on_head: F,
+    ) -> Result<(u16, Vec<(String, String)>, Bytes, String, RequestTimings, T), SluiceError>
+    where
+        F: FnOnce(u16, &[(String, String)], &RequestTimings) -> T,
+    {
         let (response, t_start, headers_us, cold_setup_us) =
             self.send_head_with_goaway_rollover(req).await?;
 
@@ -213,6 +228,13 @@ impl WreqShardHandle {
         let final_url = response.uri().to_string();
         let http_version = format_version(response.version());
         let resp_headers = extract_headers(response.headers());
+        let head_timings = RequestTimings::from_measurements(
+            headers_us,
+            headers_us,
+            cold_setup_us,
+            http_version.clone(),
+        );
+        let hook_out = on_head(status, &resp_headers, &head_timings);
 
         let body = response
             .bytes()
@@ -223,7 +245,7 @@ impl WreqShardHandle {
         let timings =
             RequestTimings::from_measurements(headers_us, total_us, cold_setup_us, http_version);
 
-        Ok((status, resp_headers, body, final_url, timings))
+        Ok((status, resp_headers, body, final_url, timings, hook_out))
     }
 
     /// Executes a request and pumps response body chunks over a bounded backpressured
@@ -326,11 +348,21 @@ fn format_version(v: Version) -> String {
     }
 }
 
+fn collect_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> SluiceError {
     if err.is_timeout() {
         return SluiceError::Timeout(0);
     }
-    let msg = err.to_string();
+    let msg = collect_error_chain(&err);
     let lower = msg.to_ascii_lowercase();
     // Never blame a healthy proxy for an origin-side TLS certificate verification failure.
     let is_origin_tls_err = lower.contains("certificate")
@@ -338,19 +370,32 @@ fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> SluiceError {
         || lower.contains("unknown issuer")
         || lower.contains("self-signed")
         || lower.contains("ssl routines");
-    if !is_origin_tls_err
-        && let Some(proxy) = proxy_url
-        && (lower.contains("proxy")
+    if !is_origin_tls_err && let Some(proxy) = proxy_url {
+        if lower.contains("407")
+            || lower.contains("proxy authentication")
+            || lower.contains("authorization required")
+            || lower.contains("auth failure")
+            || lower.contains("auth failed")
+            || lower.contains("authentication failed")
+            || lower.contains("invalid auth")
+            || lower.contains("no acceptable auth")
+            || (lower.contains("socks") && (lower.contains("auth") || lower.contains("password")))
+        {
+            return SluiceError::ProxyAuthFailed {
+                proxy: redact_proxy_url(proxy),
+            };
+        }
+        if lower.contains("proxy")
             || lower.contains("socks")
             || lower.contains("tunnel")
             || lower.contains("502")
-            || lower.contains("407")
-            || (err.is_connect() && !lower.contains("tls")))
-    {
-        return SluiceError::ProxyError {
-            proxy: redact_proxy_url(proxy),
-            message: msg,
-        };
+            || (err.is_connect() && !lower.contains("tls"))
+        {
+            return SluiceError::ProxyError {
+                proxy: redact_proxy_url(proxy),
+                message: msg,
+            };
+        }
     }
     SluiceError::Transport(msg)
 }

@@ -23,6 +23,8 @@ jobs:
           toolchain: 1.96.0
           components: rustfmt, clippy
 
+      - uses: Swatinem/rust-cache@v2
+
       - uses: pnpm/action-setup@v4
         with:
           version: 12
@@ -35,5 +37,5 @@ jobs:
       - name: Install JS workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run full verification gate (lint + L1/L2/L3 + Crawlee v4 compat)
-        run: just verify && just verify-compat
+      - name: Run full verification gate (lint + L1/L2/L3 + Crawlee v4 compat + pure-Rust)
+        run: just verify

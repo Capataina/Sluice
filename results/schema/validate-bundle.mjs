@@ -27,6 +27,9 @@ for (const scId of expectedScenarios) {
         assert(Array.isArray(c.ticks) && c.ticks.length > 0, `missing time-series ticks in ${scId}/${cand}`);
         if (cand === 'sluice') {
             assert(c.ja4_drift_violations === 0, `Sluice recorded JA4 drift in ${scId}`);
+            if (typeof c.h2_drift_violations === 'number') {
+                assert(c.h2_drift_violations === 0, `Sluice recorded H2 Akamai drift in ${scId}`);
+            }
             assert(
                 c.sluice_metrics &&
                     c.sluice_metrics.warmHits + c.sluice_metrics.coldHandshakes === c.sluice_metrics.requestsTotal,
