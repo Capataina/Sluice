@@ -1,7 +1,7 @@
 {
   "name": "@capataina/sluice",
   "version": "1.2.0",
-  "description": "Production browser-TLS fetch() and Crawlee v4 HTTP transport — zero TLS thrashing, Origin-Aware P2C proxy routing, L4-L7 header coherence, and per-(origin, proxy) AIMD pacing",
+  "description": "Adaptive Session-Coherent TLS Pool & Congestion-Controlled Proxy Multiplexer — native Rust BoringSSL fetch() and Crawlee v4 transport",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

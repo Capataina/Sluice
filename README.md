@@ -1,6 +1,6 @@
-# Sluice (`@capataina/sluice`) — Production Browser-TLS `fetch()` & Crawlee v4 Transport
+# Sluice — Adaptive Session-Coherent TLS Pool & Congestion-Controlled Proxy Multiplexer
 
-> **Zero TLS thrashing, Origin-Aware proxy routing, L4–L7 browser coherence, and per-`(origin, proxy)` AIMD pacing — powered by native Rust BoringSSL (`napi-rs` v3).**
+> **Drop-in native Rust BoringSSL (`napi-rs` v3) `fetch()` and Crawlee v4 transport (`@capataina/sluice`) — zero TLS thrashing, Origin-Aware P2C proxy routing, L4–L7 browser coherence, and per-`(origin, proxy)` AIMD pacing.**
 
 Hand Sluice your URLs and proxy pool and it handles the transport physics automatically: warm HTTP/2 BoringSSL tunnels per session, realistic weighted Chrome/Safari/Firefox/Edge browser fingerprints with matching `User-Agent` and `Sec-CH-UA*` headers, Origin-Aware Power-of-Two-Choices (P2C) routing that steers around per-website blocks without burning healthy proxies, and surgical per-`(origin, proxy)` AIMD pacing on `429`, `503`, origin tarpits, and WAF soft-blocks.
 
