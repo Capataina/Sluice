@@ -1,0 +1,14 @@
+{
+  "name": "sluice-benchmarks",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@apify/datastructures": "^3.0.1",
+    "@crawlee/http": "^4.0.0",
+    "@crawlee/http-client": "^4.0.0",
+    "@crawlee/impit-client": "^4.0.0",
+    "impit": "^0.14.9",
+    "tough-cookie": "^6.1.0",
+    "sluice-http": "workspace:*"
+  }
+}

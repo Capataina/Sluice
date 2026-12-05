@@ -1,0 +1,130 @@
+name: Release Prebuilds
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-napi:
+    name: Build & Smoke-Test (${{ matrix.settings.target }})
+    runs-on: ${{ matrix.settings.host }}
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            npm_dir: darwin-arm64
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            npm_dir: linux-x64-gnu
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            npm_dir: linux-arm64-gnu
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            npm_dir: win32-x64-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
+
+      - name: Install native build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+          targets: ${{ matrix.settings.target }}
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build native N-API binary and TypeScript package
+        run: |
+          pnpm --filter sluice-http run build:native -- --target ${{ matrix.settings.target }}
+          pnpm --filter sluice-http run build:ts
+
+      - name: Cold npm pack & zero-Rust smoke test
+        shell: bash
+        run: |
+          PACK_DIR=$(mktemp -d)
+          (cd packages/sluice-http && npm pack --pack-destination "$PACK_DIR")
+          TARBALL=$(ls "$PACK_DIR"/sluice-http-*.tgz | head -n 1)
+          SMOKE_DIR=$(mktemp -d)
+          cd "$SMOKE_DIR"
+          npm init -y >/dev/null
+          npm install "$TARBALL" @crawlee/http@^4.0.0 >/dev/null
+          # Verify loading and instantiating SluiceHttpClient with rustc/cargo stripped from PATH
+          PATH="/usr/local/bin:/usr/bin:/bin:$(dirname "$(which node)")" node -e "
+            import('sluice-http').then(async ({ SluiceHttpClient }) => {
+              const client = new SluiceHttpClient({ maxPoolMemoryMb: 64 });
+              const m = client.getMetrics();
+              if (m.requestsTotal !== 0) process.exit(1);
+              await client.close();
+              console.log('Cold zero-Rust smoke test passed:', Object.keys(m).length, 'metric fields');
+            });
+          "
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sluice-napi-${{ matrix.settings.npm_dir }}
+          path: |
+            packages/sluice-http/native/*.node
+            packages/sluice-http/native/index.cjs
+            packages/sluice-http/native/index.d.ts
+
+  assemble-release:
+    name: Assemble Multi-Platform sluice-http Release Tarball
+    needs: build-napi
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install JS deps and compile TypeScript
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter sluice-http run build:ts
+
+      - name: Download all 4 platform N-API binaries into native/
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sluice-napi-*
+          merge-multiple: true
+          path: packages/sluice-http/native
+
+      - name: Pack unified multi-platform sluice-http tarball
+        run: |
+          ls -lh packages/sluice-http/native
+          mkdir -p release-dist
+          (cd packages/sluice-http && npm pack --pack-destination ../../release-dist)
+
+      - name: Upload assembled multi-platform release package
+        uses: actions/upload-artifact@v4
+        with:
+          name: sluice-http-release-tarball
+          path: release-dist/sluice-http-*.tgz

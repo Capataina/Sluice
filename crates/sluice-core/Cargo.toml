@@ -1,0 +1,31 @@
+[package]
+name = "sluice-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+dashmap.workspace = true
+futures-util = "0.3"
+hdrhistogram.workspace = true
+http.workspace = true
+httpdate.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+tower = "0.5"
+tracing.workspace = true
+url.workspace = true
+wreq = { version = "6.0.0-rc.31", features = ["gzip", "brotli", "deflate", "zstd", "socks", "stream"] }
+wreq-util.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+sluice-sim = { path = "../sluice-sim" }
