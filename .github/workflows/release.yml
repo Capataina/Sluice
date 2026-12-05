@@ -45,6 +45,11 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install cmake ninja
 
+      - name: Install native build dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install -y nasm ninja
+
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.0
@@ -164,11 +169,40 @@ jobs:
           merge-multiple: true
           path: packages/sluice-http/native
 
+      - name: Stage npm README (with absolute GitHub image/doc links) and LICENSE
+        shell: bash
+        run: |
+          cp LICENSE packages/sluice-http/LICENSE
+          node -e "
+            const fs = require('node:fs');
+            let md = fs.readFileSync('README.md', 'utf8');
+            md = md
+              .replaceAll('(results/viewer-preview.png)', '(https://raw.githubusercontent.com/Capataina/Sluice/main/results/viewer-preview.png)')
+              .replaceAll('(paper/sluice.pdf)', '(https://github.com/Capataina/Sluice/blob/main/paper/sluice.pdf)')
+              .replaceAll('(results/v1.0-research-bundle.json)', '(https://github.com/Capataina/Sluice/blob/main/results/v1.0-research-bundle.json)')
+              .replaceAll('(results/latest.csv)', '(https://github.com/Capataina/Sluice/blob/main/results/latest.csv)')
+              .replaceAll('(LICENSE)', '(https://github.com/Capataina/Sluice/blob/main/LICENSE)');
+            fs.writeFileSync('packages/sluice-http/README.md', md);
+          "
+
       - name: Pack multi-platform @capataina/sluice tarball
+        shell: bash
         run: |
           ls -lh packages/sluice-http/native
+          for f in \
+            sluice-napi.darwin-arm64.node \
+            sluice-napi.linux-x64-gnu.node \
+            sluice-napi.linux-arm64-gnu.node \
+            sluice-napi.linux-x64-musl.node \
+            sluice-napi.win32-x64-msvc.node \
+            index.cjs index.d.ts; do
+            test -f "packages/sluice-http/native/$f" || { echo "Missing native/$f"; exit 1; }
+          done
           mkdir -p release-dist
           (cd packages/sluice-http && npm pack --pack-destination ../../release-dist)
+          TARBALL=$(ls release-dist/capataina-sluice-*.tgz | head -n 1)
+          ls -lh "$TARBALL"
+          tar -tzf "$TARBALL" | grep -E 'package/(README\.md|LICENSE|native/sluice-napi\.)'
 
       - name: Upload assembled multi-platform release package
         uses: actions/upload-artifact@v4
