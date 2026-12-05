@@ -113,7 +113,7 @@ async function main() {
         ? SCENARIOS.filter((s) => opts.scenarios.includes(s.id))
         : SCENARIOS;
 
-    const runId = `v1.1-${opts.scale}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
+    const runId = `v1.0-${opts.scale}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
     const runDir = join(RESULTS_ROOT, runId);
     mkdirSync(runDir, { recursive: true });
 
@@ -271,6 +271,32 @@ async function main() {
                     distinct_ja4_hashes: repeatRuns[0].server.distinct_ja4_hashes,
                     h2_drift_violations: Math.max(...repeatRuns.map((x) => x.server.h2_drift_violations ?? 0)),
                     distinct_h2_fingerprints: repeatRuns[0].server.distinct_h2_fingerprints ?? [],
+                    spread: {
+                        server_tls_handshakes: [
+                            Math.min(...repeatRuns.map((x) => x.server.tls_handshakes_total)),
+                            Math.max(...repeatRuns.map((x) => x.server.tls_handshakes_total)),
+                        ],
+                        healthy_goodput_rps: [
+                            Number(Math.min(...repeatRuns.map((x) => x.client.healthy_goodput_rps)).toFixed(2)),
+                            Number(Math.max(...repeatRuns.map((x) => x.client.healthy_goodput_rps)).toFixed(2)),
+                        ],
+                        latency_p95_ms: [
+                            Number(Math.min(...repeatRuns.map((x) => x.client.latency_p95_ms)).toFixed(2)),
+                            Number(Math.max(...repeatRuns.map((x) => x.client.latency_p95_ms)).toFixed(2)),
+                        ],
+                        healthy_p95_ms: [
+                            Number(Math.min(...repeatRuns.map((x) => x.client.healthy_p95_ms)).toFixed(2)),
+                            Number(Math.max(...repeatRuns.map((x) => x.client.healthy_p95_ms)).toFixed(2)),
+                        ],
+                        server_429s: [
+                            Math.min(...repeatRuns.map((x) => x.server.responses_429)),
+                            Math.max(...repeatRuns.map((x) => x.server.responses_429)),
+                        ],
+                        peak_rss_mib: [
+                            Number(Math.min(...repeatRuns.map((x) => x.client.peak_rss_mib)).toFixed(2)),
+                            Number(Math.max(...repeatRuns.map((x) => x.client.peak_rss_mib)).toFixed(2)),
+                        ],
+                    },
                     warm_reuse_ratio:
                         candidate === 'sluice'
                             ? Number(

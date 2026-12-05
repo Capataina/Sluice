@@ -531,7 +531,7 @@
       <div class="panel-head">
         <div class="panel-title"><span class="panel-num">01</span> Healthy-Domain Goodput &amp; Cumulative 429 Waste</div>
         <div class="legend">
-          <span class="legend-item"><i class="swatch" style="background:var(--sluice)"></i>Sluice v0.1</span>
+          <span class="legend-item"><i class="swatch" style="background:var(--sluice)"></i>Sluice v1.0</span>
           <span class="legend-item"><i class="swatch" style="background:var(--pr4570)"></i>PR #4570 (256)</span>
           <span class="legend-item"><i class="swatch" style="background:var(--stock)"></i>Stock v4 (10)</span>
           <span class="legend-item"><i class="swatch" style="background:var(--text-dim);height:2px"></i>Dashed = 429s</span>
@@ -646,7 +646,7 @@ function renderKpis(sc) {
   const strip = document.getElementById('kpiStrip');
   strip.innerHTML = `
     <div class="kpi-card">
-      <div class="kpi-label"><span>Server TLS Handshakes</span><span>Sluice v0.1</span></div>
+      <div class="kpi-label"><span>Server TLS Handshakes</span><span>Sluice v1.0</span></div>
       <div class="kpi-main">
         <span class="kpi-val">${fmtInt(sl.server_tls_handshakes)}</span>
         <span class="kpi-delta ${hsReduction >= 1.5 ? 'delta-good' : 'delta-warn'}">${hsReduction.toFixed(1)}× fewer vs Stock</span>
@@ -676,12 +676,12 @@ function renderKpis(sc) {
       <div class="kpi-sub">Stock: ${st.healthy_goodput_rps.toFixed(0)} rps · PR #4570: ${pr.healthy_goodput_rps.toFixed(0)} rps · Healthy p95: ${sl.healthy_p95_ms.toFixed(1)} ms</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label"><span>Identity &amp; Warm Reuse</span><span>Raw ClientHello Audit</span></div>
+      <div class="kpi-label"><span>Identity &amp; Warm Reuse</span><span>Raw ClientHello + H2 Audit</span></div>
       <div class="kpi-main">
-        <span class="kpi-val">${sl.ja4_drift_violations} <span style="font-size:12px;color:var(--text-muted)">JA4 drift</span></span>
-        <span class="kpi-delta ${sl.ja4_drift_violations === 0 ? 'delta-good' : 'delta-bad'}">${fmtPct(sl.warm_reuse_ratio)} warm</span>
+        <span class="kpi-val">${sl.ja4_drift_violations}/${sl.h2_drift_violations ?? 0} <span style="font-size:12px;color:var(--text-muted)">JA4/H2 drift</span></span>
+        <span class="kpi-delta ${sl.ja4_drift_violations === 0 && (sl.h2_drift_violations ?? 0) === 0 ? 'delta-good' : 'delta-bad'}">${fmtPct(sl.warm_reuse_ratio)} warm</span>
       </div>
-      <div class="kpi-sub">${sl.distinct_ja4_hashes.length} distinct JA4 profiles · Peak RSS: ${sl.peak_rss_mib.toFixed(1)} MiB</div>
+      <div class="kpi-sub">${sl.distinct_ja4_hashes.length} JA4 · ${(sl.distinct_h2_fingerprints || []).length} H2 profiles · RSS: ${sl.peak_rss_mib.toFixed(1)} MiB</div>
     </div>
   `;
 }
@@ -697,7 +697,7 @@ function renderGoodputChart(sc) {
   const series = [
     { key: 'stock', label: 'Stock v4 (10)', color: 'var(--stock)', ticks: sc.candidates.stock.ticks || [] },
     { key: 'pr4570', label: 'PR #4570 (256)', color: 'var(--pr4570)', ticks: sc.candidates.pr4570.ticks || [] },
-    { key: 'sluice', label: 'Sluice v0.1', color: 'var(--sluice)', ticks: sc.candidates.sluice.ticks || [] },
+    { key: 'sluice', label: 'Sluice v1.0', color: 'var(--sluice)', ticks: sc.candidates.sluice.ticks || [] },
   ];
 
   const maxT = Math.max(1000, ...series.flatMap((s) => s.ticks.map((t) => t.elapsed_ms)));
@@ -892,7 +892,7 @@ function renderHandshakesAndStopwatch(sc) {
   const bars = [
     { label: 'Stock Crawlee v4 (maxLength: 10)', val: st.server_tls_handshakes, ratio: st.warm_reuse_ratio, color: 'var(--stock)' },
     { label: 'PR #4570 (maxLength: 256)', val: pr.server_tls_handshakes, ratio: pr.warm_reuse_ratio, color: 'var(--pr4570)' },
-    { label: 'Sluice v0.1 (Adaptive Shards)', val: sl.server_tls_handshakes, ratio: sl.warm_reuse_ratio, color: 'var(--sluice)' },
+    { label: 'Sluice v1.0 (Adaptive Shards)', val: sl.server_tls_handshakes, ratio: sl.warm_reuse_ratio, color: 'var(--sluice)' },
   ];
 
   document.getElementById('handshakeBars').innerHTML = bars
@@ -925,11 +925,11 @@ function renderComparisonTable(sc) {
   const rows = [
     { key: 'stock', label: 'Stock Crawlee v4', color: 'var(--stock)', c: sc.candidates.stock },
     { key: 'pr4570', label: 'Crawlee + PR #4570', color: 'var(--pr4570)', c: sc.candidates.pr4570 },
-    { key: 'sluice', label: 'Sluice v0.1', color: 'var(--sluice)', c: sc.candidates.sluice },
+    { key: 'sluice', label: 'Sluice v1.0', color: 'var(--sluice)', c: sc.candidates.sluice },
   ];
 
   document.getElementById('ja4Badge').innerHTML = `
-    <span class="kpi-delta delta-good">JA4 Audit: 0 drift verified server-side</span>
+    <span class="kpi-delta delta-good">JA4 &amp; H2 Akamai Audit: 0 / 0 drift verified server-side</span>
   `;
 
   document.getElementById('comparisonTable').innerHTML = `

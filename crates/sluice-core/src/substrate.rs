@@ -196,7 +196,7 @@ impl WreqShardHandle {
                     return Ok((response, t_start, headers_us, cold_setup_us));
                 }
                 Err(err) => {
-                    let msg = err.to_string().to_ascii_lowercase();
+                    let msg = collect_error_chain(&err).to_ascii_lowercase();
                     let is_h2_rollover = msg.contains("goaway")
                         || msg.contains("refused_stream")
                         || msg.contains("connection closed before message completed");
@@ -348,11 +348,21 @@ fn format_version(v: Version) -> String {
     }
 }
 
+fn collect_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> SluiceError {
     if err.is_timeout() {
         return SluiceError::Timeout(0);
     }
-    let msg = err.to_string();
+    let msg = collect_error_chain(&err);
     let lower = msg.to_ascii_lowercase();
     // Never blame a healthy proxy for an origin-side TLS certificate verification failure.
     let is_origin_tls_err = lower.contains("certificate")
@@ -363,9 +373,13 @@ fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> SluiceError {
     if !is_origin_tls_err && let Some(proxy) = proxy_url {
         if lower.contains("407")
             || lower.contains("proxy authentication")
+            || lower.contains("authorization required")
+            || lower.contains("auth failure")
             || lower.contains("auth failed")
             || lower.contains("authentication failed")
-            || (lower.contains("socks") && lower.contains("auth"))
+            || lower.contains("invalid auth")
+            || lower.contains("no acceptable auth")
+            || (lower.contains("socks") && (lower.contains("auth") || lower.contains("password")))
         {
             return SluiceError::ProxyAuthFailed {
                 proxy: redact_proxy_url(proxy),

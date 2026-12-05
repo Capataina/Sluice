@@ -147,7 +147,9 @@ function pathMatches(reqPath: string, cookiePath: string): boolean {
 /**
  * Zero-dependency RFC 6265 in-memory per-session cookie jar for standalone `createSluiceFetch()`.
  * Keeps cookies isolated by session key (supporting both string `sessionId` and a private
- * anonymous `Symbol`), rejects public-suffix supercookies (`Domain=co.uk`), and wipes state on retirement.
+ * anonymous `Symbol`), rejects common public-suffix supercookies (`Domain=co.uk`), and wipes
+ * state on retirement. For full Mozilla Public Suffix List (PSL) compliance, pass
+ * `cookieJar: () => new CookieJar()` from `tough-cookie`.
  */
 export class SessionCookieJar implements SessionCookieJarLike {
     readonly #sessions = new Map<string | symbol, Map<string, StoredCookie>>();

@@ -4,6 +4,7 @@ import readline from 'node:readline';
 
 import { CheerioCrawler, Configuration, ProxyConfiguration, Session, SessionPool } from '@crawlee/cheerio';
 import { BaseHttpClient } from '@crawlee/http-client';
+import { CookieJar as ToughCookieJar } from 'tough-cookie';
 import {
     renderTerminalFrame,
     SluiceHttpClient,
@@ -499,5 +500,141 @@ describe('Upstream Crawlee v4 Compliance Gate & v0.5 / Extension Verification (#
         expect(includedEcho.cookie).toContain('keep=yes');
         expect(strictSingleJarCalls.length).toBeGreaterThanOrEqual(4);
         await credFetch.close();
-    }, 20_000);
+
+        // 6. Real `tough-cookie` CookieJar integration via factory (full Mozilla PSL compliance).
+        const toughFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            cookieJar: () => new ToughCookieJar(),
+        });
+        await toughFetch(`${o0}/set-cookie?tc_val=real_tough`, { sessionId: 'tc-s1' });
+        const tcEcho = (await (
+            await toughFetch(`${o0}/echo`, { sessionId: 'tc-s1' })
+        ).json()) as { cookie: string };
+        expect(tcEcho.cookie).toContain('tc_val=real_tough');
+        const tcSibling = (await (
+            await toughFetch(`${o0}/echo`, { sessionId: 'tc-s2' })
+        ).json()) as { cookie: string };
+        expect(tcSibling.cookie).toBe('');
+        await toughFetch.close();
+
+        // 7. HTTP 502 response retry failover (`excludeProxies` ensures retry hits sibling proxy, not same proxy).
+        const beforeStats = (await (await fetch(`${manifest.admin_url}/stats`)).json()) as {
+            per_proxy: Array<{ connect_tunnels_total: number }>;
+        };
+        const t0Before = beforeStats.per_proxy[0]!.connect_tunnels_total;
+        const t1Before = beforeStats.per_proxy[1]!.connect_tunnels_total;
+        const http502Fetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies: [proxies[0]!, proxies[1]!],
+            retries: 1,
+        });
+        const r502 = await http502Fetch(`${o0}/status/502`);
+        expect(r502.status).toBe(502);
+        const afterStats = (await (await fetch(`${manifest.admin_url}/stats`)).json()) as {
+            per_proxy: Array<{ connect_tunnels_total: number }>;
+        };
+        expect(afterStats.per_proxy[0]!.connect_tunnels_total).toBeGreaterThan(t0Before);
+        expect(afterStats.per_proxy[1]!.connect_tunnels_total).toBeGreaterThan(t1Before);
+        await http502Fetch.close();
+
+        // 8. Post-cookie-await AbortSignal (zero native dispatches) + in-flight retireSession cookie-race guard.
+        const abortController = new AbortController();
+        const abortDuringJarFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            cookieJar: {
+                async getCookieString() {
+                    abortController.abort();
+                    return 'should-never-send=1';
+                },
+                async setCookie() {},
+            },
+        });
+        let abortJarErr: unknown;
+        try {
+            await abortDuringJarFetch(`${o0}/echo`, { signal: abortController.signal });
+        } catch (err) {
+            abortJarErr = err;
+        }
+        expect(abortJarErr).toBeInstanceOf(FetchTransportError);
+        expect((abortJarErr as SluiceTransportError).code).toBe('ABORTED');
+        expect(abortDuringJarFetch.getMetrics().requestsTotal).toBe(0);
+        await abortDuringJarFetch.close();
+
+        // In-flight retireSession during active Set-Cookie request discards stale Set-Cookie.
+        let releaseLookup!: () => void;
+        const lookupBlocked = new Promise<void>((res) => {
+            releaseLookup = res;
+        });
+        let lookupStarted!: () => void;
+        const onLookupStarted = new Promise<void>((res) => {
+            lookupStarted = res;
+        });
+        const raceInner = new SessionCookieJar();
+        let pauseFirst = true;
+        const raceFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies,
+            cookieJar: {
+                async getCookieStringForSession(url, key) {
+                    if (pauseFirst) {
+                        pauseFirst = false;
+                        lookupStarted();
+                        await lookupBlocked;
+                    }
+                    return raceInner.getCookieStringForSession(url, key);
+                },
+                setCookieForSession(h, url, key) {
+                    raceInner.setCookieForSession(h, url, key);
+                },
+                clearSession(key) {
+                    raceInner.clearSession(key);
+                },
+            },
+        });
+        const inflightReq = raceFetch(`${o0}/set-cookie?stale=poison`, { sessionId: 'race-s1' });
+        await onLookupStarted;
+        raceFetch.retireSession('race-s1');
+        releaseLookup();
+        await inflightReq;
+        const postRetireEcho = (await (
+            await raceFetch(`${o0}/echo`, { sessionId: 'race-s1' })
+        ).json()) as { cookie: string };
+        expect(postRetireEcho.cookie).toBe('');
+        await raceFetch.close();
+
+        // 9. Typed PROXY_AUTH_FAILED & PROXY_CIRCUIT_OPEN over N-API.
+        const errFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            aimd: { maxQueueWaitMs: 50 },
+        });
+        let authErr: unknown;
+        try {
+            await errFetch(`${o0}/echo`, {
+                proxyUrl: manifest.socks5_proxy.auth_url.replace('secret', 'badpass'),
+            });
+        } catch (err) {
+            authErr = err;
+        }
+        expect(authErr).toBeInstanceOf(FetchTransportError);
+        expect((authErr as SluiceTransportError).code).toBe('PROXY_AUTH_FAILED');
+
+        await fetch(`${manifest.admin_url}/proxy-fault?id=0&enabled=true`, { method: 'POST' });
+        try {
+            await errFetch(`${o0}/echo`, { proxyUrl: proxies[0]! }).catch(() => {});
+            let circuitErr: unknown;
+            try {
+                await errFetch(`${o0}/echo`, { proxyUrl: proxies[0]! });
+            } catch (err) {
+                circuitErr = err;
+            }
+            expect(circuitErr).toBeInstanceOf(FetchTransportError);
+            expect((circuitErr as SluiceTransportError).code).toBe('PROXY_CIRCUIT_OPEN');
+            expect((circuitErr as SluiceTransportError).retryAfterMs).toBeGreaterThan(0);
+        } finally {
+            await fetch(`${manifest.admin_url}/proxy-fault?id=0&enabled=false`, { method: 'POST' });
+            await errFetch.close();
+        }
+    }, 25_000);
 });
