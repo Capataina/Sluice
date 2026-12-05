@@ -94,8 +94,10 @@ jobs:
               LIBCLANG_PATH=$(dirname "$(find /usr/lib -name "libclang.so*" | head -n 1)")
               export LIBCLANG_PATH
               echo "Using LIBCLANG_PATH=$LIBCLANG_PATH"
-              cargo build --release --manifest-path crates/sluice-napi/Cargo.toml --target x86_64-unknown-linux-musl
-              cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/libsluice_napi.so" "$OUT_FILE"
+              # Omit --target on native x86_64-unknown-linux-musl host so RUSTFLAGS=-crt-static
+              # also applies to build.rs (bindgen needs dlopen for libclang.so).
+              cargo build --release --manifest-path crates/sluice-napi/Cargo.toml
+              cp "$CARGO_TARGET_DIR/release/libsluice_napi.so" "$OUT_FILE"
               chown "$HOST_UID:$HOST_GID" "$OUT_FILE"
               chmod 644 "$OUT_FILE"
             '
