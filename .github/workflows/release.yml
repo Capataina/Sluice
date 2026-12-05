@@ -77,10 +77,11 @@ jobs:
           test -f "packages/sluice-http/native/${{ matrix.settings.node_file }}"
           pnpm --filter @capataina/sluice run build:ts
 
-      - name: Build native N-API binary and TypeScript package (Alpine musl via rust:1.96-alpine)
+      - name: Build native N-API binary (Alpine musl via rust:1.96-alpine)
         if: matrix.settings.npm_dir == 'linux-x64-musl'
         shell: bash
         run: |
+          mkdir -p packages/sluice-http/native
           docker run --rm \
             -v "$PWD:/work" \
             -w /work \
@@ -102,7 +103,6 @@ jobs:
               chmod 644 "$OUT_FILE"
             '
           test -f "packages/sluice-http/native/${{ matrix.settings.node_file }}"
-          pnpm --filter @capataina/sluice run build:ts
 
       - name: Cold npm pack & zero-Rust smoke test (glibc/macOS/Windows — standalone /fetch without Crawlee + Crawlee drop-in)
         if: matrix.settings.npm_dir != 'linux-x64-musl'
@@ -141,26 +141,8 @@ jobs:
             });
           "
 
-      - name: Cold Alpine musl smoke test (Docker node:22-alpine)
-        if: matrix.settings.npm_dir == 'linux-x64-musl'
-        shell: bash
-        run: |
-          PACK_DIR=$(mktemp -d)
-          (cd packages/sluice-http && npm pack --pack-destination "$PACK_DIR")
-          TARBALL_NAME=$(basename "$(ls "$PACK_DIR"/capataina-sluice-*.tgz | head -n 1)")
-          docker run --rm -v "$PACK_DIR:/pack:ro" node:22-alpine sh -eu -c "
-            mkdir -p /smoke && cd /smoke && npm init -y >/dev/null
-            npm install /pack/$TARBALL_NAME >/dev/null
-            node -e \"import('@capataina/sluice/fetch').then(async ({ createSluiceFetch, SluiceTransportError }) => {
-              if (typeof SluiceTransportError !== 'function') process.exit(1);
-              const sf = createSluiceFetch({ tlsProfiles: 'auto', cookieJar: true });
-              if (sf.getMetrics().requestsTotal !== 0) process.exit(1);
-              await sf.close();
-              console.log('Alpine musl cold smoke test passed');
-            });\"
-          "
-
-      - name: Upload native artifact
+      - name: Upload native artifact (glibc/macOS/Windows)
+        if: matrix.settings.npm_dir != 'linux-x64-musl'
         uses: actions/upload-artifact@v4
         with:
           name: sluice-napi-${{ matrix.settings.npm_dir }}
@@ -168,6 +150,13 @@ jobs:
             packages/sluice-http/native/${{ matrix.settings.node_file }}
             packages/sluice-http/native/index.cjs
             packages/sluice-http/native/index.d.ts
+
+      - name: Upload native artifact (Alpine musl)
+        if: matrix.settings.npm_dir == 'linux-x64-musl'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sluice-napi-${{ matrix.settings.npm_dir }}
+          path: packages/sluice-http/native/${{ matrix.settings.node_file }}
 
   assemble-release:
     name: Assemble 5-OS @capataina/sluice Release Artifacts (Ready for npm Publish)
@@ -185,17 +174,17 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Install JS deps and compile TypeScript
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm --filter @capataina/sluice run build:ts
-
       - name: Download all 5 platform N-API binaries into native/
         uses: actions/download-artifact@v4
         with:
           pattern: sluice-napi-*
           merge-multiple: true
           path: packages/sluice-http/native
+
+      - name: Install JS deps and compile TypeScript
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @capataina/sluice run build:ts
 
       - name: Stage npm README (with absolute GitHub image/doc links) and LICENSE
         shell: bash
@@ -231,6 +220,22 @@ jobs:
           TARBALL=$(ls release-dist/capataina-sluice-*.tgz | head -n 1)
           ls -lh "$TARBALL"
           tar -tzf "$TARBALL" | grep -E 'package/(README\.md|LICENSE|native/sluice-napi\.)'
+
+      - name: Cold Alpine musl smoke test on final 5-OS tarball (Docker node:22-alpine)
+        shell: bash
+        run: |
+          TARBALL_NAME=$(basename "$(ls release-dist/capataina-sluice-*.tgz | head -n 1)")
+          docker run --rm -v "$PWD/release-dist:/pack:ro" node:22-alpine sh -eu -c "
+            mkdir -p /smoke && cd /smoke && npm init -y >/dev/null
+            npm install /pack/$TARBALL_NAME >/dev/null
+            node -e \"import('@capataina/sluice/fetch').then(async ({ createSluiceFetch, SluiceTransportError }) => {
+              if (typeof SluiceTransportError !== 'function') process.exit(1);
+              const sf = createSluiceFetch({ tlsProfiles: 'auto', cookieJar: true });
+              if (sf.getMetrics().requestsTotal !== 0) process.exit(1);
+              await sf.close();
+              console.log('Final 5-OS tarball Alpine musl cold smoke test passed');
+            });\"
+          "
 
       - name: Upload assembled multi-platform release package
         uses: actions/upload-artifact@v4
