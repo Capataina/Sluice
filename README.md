@@ -1,5 +1,6 @@
 # Sluice — Adaptive Session-Coherent TLS Pool & Congestion-Controlled Proxy Multiplexer
 
+[![npm](https://img.shields.io/npm/v/@capataina/sluice.svg?color=cb3837)](https://www.npmjs.com/package/@capataina/sluice)
 [![CI (Linux x64)](https://github.com/Capataina/Sluice/actions/workflows/ci.yml/badge.svg)](https://github.com/Capataina/Sluice/actions/workflows/ci.yml)
 [![White Paper](https://img.shields.io/badge/White_Paper-PDF-1A73E8.svg)](paper/sluice.pdf)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -13,6 +14,12 @@ Hand Sluice your URLs and proxy pool and it handles the transport physics automa
 ---
 
 ## Quick Start
+
+```bash
+npm install @capataina/sluice
+```
+
+*(Prebuilt native BoringSSL N-API binaries bundled for macOS `arm64`, Linux `x64`/`arm64` glibc, Linux `x64` Alpine musl, and Windows `x64` — zero Rust toolchain required.)*
 
 ### 1. Standalone Browser-TLS `fetch()` (Zero Crawlee Dependency)
 
@@ -206,7 +213,7 @@ just paper          # Regenerate vector PDF figures from results/v1.0-research-b
 
 - **Standalone plugin & generic `fetch` vs. Crawlee fork:** Chosen standalone `@capataina/sluice` implementing Crawlee v4's public `BaseHttpClient` interface alongside zero-Crawlee `@capataina/sluice/fetch` (`apify/crawlee#4570` covers the narrow upstream cache-default fix).
 - **`wreq 6.0.0-rc.31` + `wreq-util 3.0.0-rc.14` behind `substrate.rs`:** Isolated behind a single internal module so BoringSSL/H2 upgrades never touch core state machines; note `wreq` is a release candidate pending 6.0 stable.
-- **Platform verification status:** Live-verified today on **macOS `arm64`** and **Ubuntu Linux `x64` glibc**; `.github/workflows/release.yml` is wired for 5 targets (`darwin-arm64`, `linux-x64-gnu`, `linux-arm64-gnu`, `linux-x64-musl`, `win32-x64-msvc`) including an Alpine Docker smoke test when tagged for release.
+- **Platform verification status:** All 5 prebuilt N-API targets (`darwin-arm64`, `linux-x64-gnu`, `linux-arm64-gnu`, `linux-x64-musl` on `node:22-alpine` Docker, and `win32-x64-msvc`) are built, cold smoke-tested in [`.github/workflows/release.yml`](.github/workflows/release.yml), and bundled in [`@capataina/sluice@1.0.0`](https://www.npmjs.com/package/@capataina/sluice).
 - **Honest anti-bot limits:** Local £0 benchmarks prove networking physics (TLS handshakes, H2 reuse, AIMD isolation, `429` waste, `p95` latency, RSS, and raw `ClientHello` JA4 / H2 Akamai coherence). They do **not** claim closed-source Cloudflare/Akamai ML IP-reputation bypass or JavaScript challenge execution.
 
 ## License
