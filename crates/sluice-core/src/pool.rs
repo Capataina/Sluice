@@ -16,6 +16,9 @@ pub struct ShardKey {
     pub session_generation: u64,
     pub ignore_tls_errors: bool,
     pub use_http2: bool,
+    /// When true (`ProxyMode::Rotating` on sessionless traffic), disables cross-request idle
+    /// connection reuse so rotating residential proxy gateways issue a fresh exit IP per request.
+    pub rotating_ephemeral: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +245,7 @@ mod tests {
             session_generation: 1,
             ignore_tls_errors: false,
             use_http2: true,
+            rotating_ephemeral: false,
         }
     }
 

@@ -22,6 +22,10 @@ export function buildNativeEngineConfig(
     if (options.defaultTlsProfile !== undefined) {
         nativeConfig.defaultTlsProfile = options.defaultTlsProfile;
     }
+    if (options.tlsProfiles !== undefined) {
+        nativeConfig.tlsProfiles =
+            options.tlsProfiles === 'auto' ? ['auto'] : [...options.tlsProfiles];
+    }
     if (options.useHttp2 !== undefined) {
         nativeConfig.useHttp2 = options.useHttp2;
     }
@@ -33,6 +37,9 @@ export function buildNativeEngineConfig(
     }
     if (options.proxies !== undefined) {
         nativeConfig.proxies = [...options.proxies];
+    }
+    if (options.proxyMode !== undefined) {
+        nativeConfig.proxyMode = options.proxyMode;
     }
     if (options.headerCoherence !== undefined) {
         nativeConfig.headerCoherence = options.headerCoherence;

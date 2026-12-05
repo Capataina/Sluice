@@ -27,6 +27,9 @@ pub struct TransportRequest {
     pub body: Option<Bytes>,
     pub session_id: Option<String>,
     pub proxy_url: Option<String>,
+    /// Optional proxy URLs (raw or redacted) to exclude during Origin-Aware P2C selection
+    /// on failover retry attempts so a returned HTTP 502/soft-block tries a fresh proxy.
+    pub exclude_proxies: Vec<String>,
     pub tls_profile_hint: Option<String>,
     pub ignore_tls_errors: Option<bool>,
     pub timeout_ms: Option<u64>,
@@ -75,11 +78,12 @@ pub struct WreqShardHandle {
 impl WreqShardHandle {
     pub fn build(key: &ShardKey, config: &EngineConfig) -> Result<Self, SluiceError> {
         let tracker = Arc::new(ShardConnectTracker::default());
+        let max_idle = if key.rotating_ephemeral { 0 } else { 16 };
         let mut builder = Client::builder()
             .emulation(key.tls_profile.to_wreq_emulation())
             .redirect(redirect::Policy::none())
             .pool_idle_timeout(Duration::from_secs(config.pool_idle_timeout_secs))
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(max_idle)
             .connector_layer(TimingConnectorLayer::new(Arc::clone(&tracker)));
 
         if !key.use_http2 {
@@ -356,19 +360,28 @@ fn map_wreq_error(err: wreq::Error, proxy_url: Option<&str>) -> SluiceError {
         || lower.contains("unknown issuer")
         || lower.contains("self-signed")
         || lower.contains("ssl routines");
-    if !is_origin_tls_err
-        && let Some(proxy) = proxy_url
-        && (lower.contains("proxy")
+    if !is_origin_tls_err && let Some(proxy) = proxy_url {
+        if lower.contains("407")
+            || lower.contains("proxy authentication")
+            || lower.contains("auth failed")
+            || lower.contains("authentication failed")
+            || (lower.contains("socks") && lower.contains("auth"))
+        {
+            return SluiceError::ProxyAuthFailed {
+                proxy: redact_proxy_url(proxy),
+            };
+        }
+        if lower.contains("proxy")
             || lower.contains("socks")
             || lower.contains("tunnel")
             || lower.contains("502")
-            || lower.contains("407")
-            || (err.is_connect() && !lower.contains("tls")))
-    {
-        return SluiceError::ProxyError {
-            proxy: redact_proxy_url(proxy),
-            message: msg,
-        };
+            || (err.is_connect() && !lower.contains("tls"))
+        {
+            return SluiceError::ProxyError {
+                proxy: redact_proxy_url(proxy),
+                message: msg,
+            };
+        }
     }
     SluiceError::Transport(msg)
 }

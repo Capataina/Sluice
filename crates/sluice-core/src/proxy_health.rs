@@ -33,6 +33,7 @@ pub struct ProxyHealthSnapshot {
 }
 
 struct ProxyEntry {
+    display_proxy: String,
     consecutive_failures: u32,
     total_failures: u64,
     cooldown_until: Option<Instant>,
@@ -40,14 +41,23 @@ struct ProxyEntry {
     last_touched: Instant,
 }
 
-/// Independent proxy-endpoint circuit-breaker registry.
+fn proxy_internal_key(raw: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Independent proxy-endpoint circuit-breaker & connect-RTT registry.
 ///
-/// Law #3 (Surgical fault isolation): proxy-layer faults (`407`, `502` on CONNECT,
-/// pre-TLS TCP resets, SOCKS5 handshake errors) penalise ONLY `proxy_endpoint`,
-/// never shrinking `(origin, sibling_proxy)` AIMD congestion windows.
+/// Keyed internally by full raw proxy URL hash so credential-distinguished gateway
+/// endpoints (`user-s1@gate` vs `user-s2@gate`) stay isolated while snapshots/errors
+/// emit strictly credential-redacted display strings.
 #[derive(Default)]
 pub struct ProxyHealthRegistry {
-    proxies: DashMap<String, Mutex<ProxyEntry>>,
+    proxies: DashMap<u64, Mutex<ProxyEntry>>,
 }
 
 impl ProxyHealthRegistry {
@@ -59,7 +69,7 @@ impl ProxyHealthRegistry {
 
     /// Returns any remaining circuit-breaker cooldown for `proxy_url`.
     pub fn cooldown_remaining(&self, proxy_url: &str, now: Instant) -> Duration {
-        let key = redact_proxy_url(proxy_url);
+        let key = proxy_internal_key(proxy_url);
         let Some(entry) = self.proxies.get(&key) else {
             return Duration::ZERO;
         };
@@ -74,7 +84,7 @@ impl ProxyHealthRegistry {
         if self.proxies.len() < MAX_TRACKED_PROXIES {
             return;
         }
-        let mut stale_keys: Vec<String> = Vec::new();
+        let mut stale_keys: Vec<u64> = Vec::new();
         for entry in self.proxies.iter() {
             let guard = entry.value().lock();
             let active_cd = guard
@@ -82,7 +92,7 @@ impl ProxyHealthRegistry {
                 .and_then(|u| u.checked_duration_since(now))
                 .is_some();
             if !active_cd && now.duration_since(guard.last_touched) >= IDLE_PROXY_EXPIRY {
-                stale_keys.push(entry.key().clone());
+                stale_keys.push(*entry.key());
             }
         }
         for k in stale_keys {
@@ -93,9 +103,11 @@ impl ProxyHealthRegistry {
     /// Records a proxy-layer failure and computes exponential cooldown backoff.
     pub fn record_fault(&self, proxy_url: &str, now: Instant) -> (ProxyHealthState, Duration) {
         self.prune_idle_entries_if_needed(now);
-        let key = redact_proxy_url(proxy_url);
+        let key = proxy_internal_key(proxy_url);
+        let display = redact_proxy_url(proxy_url);
         let entry = self.proxies.entry(key).or_insert_with(|| {
             Mutex::new(ProxyEntry {
+                display_proxy: display,
                 consecutive_failures: 0,
                 total_failures: 0,
                 cooldown_until: None,
@@ -127,12 +139,14 @@ impl ProxyHealthRegistry {
     /// optionally updates its cold-connect RTT EWMA (`Stopwatch A+B`).
     pub fn record_success(&self, proxy_url: &str, cold_setup_ms: Option<f64>) {
         let now = Instant::now();
-        let key = redact_proxy_url(proxy_url);
+        let key = proxy_internal_key(proxy_url);
         if let Some(ms) = cold_setup_ms {
             self.prune_idle_entries_if_needed(now);
+            let display = redact_proxy_url(proxy_url);
             let clamped = ms.max(0.1);
             let entry = self.proxies.entry(key).or_insert_with(|| {
                 Mutex::new(ProxyEntry {
+                    display_proxy: display,
                     consecutive_failures: 0,
                     total_failures: 0,
                     cooldown_until: None,
@@ -157,7 +171,7 @@ impl ProxyHealthRegistry {
     }
 
     fn candidate_score(&self, proxy_url: &str, now: Instant) -> (bool, f64) {
-        let key = redact_proxy_url(proxy_url);
+        let key = proxy_internal_key(proxy_url);
         let Some(entry) = self.proxies.get(&key) else {
             return (true, UNMEASURED_PROXY_PRIOR_MS);
         };
@@ -178,12 +192,27 @@ impl ProxyHealthRegistry {
         (true, base_rtt)
     }
 
-    /// Health-weighted Power-of-Two-Choices (P2C) proxy selector used at session birth
-    /// (or for sessionless requests) when `EngineConfig.proxy_pool` is configured.
-    ///
-    /// Prefers non-open-circuit candidates and selects the lower-latency/healthier of
-    /// two deterministic pseudo-random probes derived from `seed`.
+    /// Health-weighted Power-of-Two-Choices (P2C) proxy selector (global proxy health only).
     pub fn select_proxy_p2c(&self, pool: &[String], seed: u64, now: Instant) -> Option<String> {
+        self.select_proxy_p2c_with_lane(pool, seed, now, |_| (true, 0.0))
+    }
+
+    /// Origin-Aware health-weighted Power-of-Two-Choices (P2C) proxy selector.
+    ///
+    /// Tier 1 prefers candidates that are BOTH globally healthy (not open-circuit) AND
+    /// ready on the target origin (`lane_scorer(proxy).0 == true`). Tier 2 falls back to
+    /// globally-ready proxies; Tier 3 falls back to all configured proxies. Within the
+    /// highest non-empty tier, compares two deterministic probes and picks the lower score.
+    pub fn select_proxy_p2c_with_lane<F>(
+        &self,
+        pool: &[String],
+        seed: u64,
+        now: Instant,
+        lane_scorer: F,
+    ) -> Option<String>
+    where
+        F: Fn(&str) -> (bool, f64),
+    {
         let non_empty: Vec<&String> = pool.iter().filter(|p| !p.trim().is_empty()).collect();
         if non_empty.is_empty() {
             return None;
@@ -192,24 +221,34 @@ impl ProxyHealthRegistry {
             return Some(non_empty[0].clone());
         }
 
-        let scored: Vec<(&String, bool, f64)> = non_empty
+        let scored: Vec<(&String, bool, bool, f64)> = non_empty
             .into_iter()
             .map(|p| {
-                let (ready, score) = self.candidate_score(p, now);
-                (p, ready, score)
+                let (global_ready, global_score) = self.candidate_score(p, now);
+                let (origin_ready, origin_penalty) = lane_scorer(p);
+                (p, global_ready, origin_ready, global_score + origin_penalty)
             })
             .collect();
 
-        let ready_candidates: Vec<(&String, f64)> = scored
+        let tier1: Vec<(&String, f64)> = scored
             .iter()
-            .filter(|(_, ready, _)| *ready)
-            .map(|(p, _, s)| (*p, *s))
+            .filter(|(_, g_ok, o_ok, _)| *g_ok && *o_ok)
+            .map(|(p, _, _, s)| (*p, *s))
             .collect();
 
-        let active: Vec<(&String, f64)> = if !ready_candidates.is_empty() {
-            ready_candidates
+        let active: Vec<(&String, f64)> = if !tier1.is_empty() {
+            tier1
         } else {
-            scored.into_iter().map(|(p, _, s)| (p, s)).collect()
+            let tier2: Vec<(&String, f64)> = scored
+                .iter()
+                .filter(|(_, g_ok, _, _)| *g_ok)
+                .map(|(p, _, _, s)| (*p, *s))
+                .collect();
+            if !tier2.is_empty() {
+                tier2
+            } else {
+                scored.into_iter().map(|(p, _, _, s)| (p, s)).collect()
+            }
         };
 
         if active.len() == 1 {
@@ -252,7 +291,7 @@ impl ProxyHealthRegistry {
                     ProxyHealthState::Degraded
                 };
                 ProxyHealthSnapshot {
-                    proxy: entry.key().clone(),
+                    proxy: guard.display_proxy.clone(),
                     state,
                     consecutive_failures: guard.consecutive_failures,
                     total_failures: guard.total_failures,

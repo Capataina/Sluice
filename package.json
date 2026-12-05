@@ -3,10 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:native": "pnpm --filter sluice-http run build:native",
-    "build": "pnpm --filter sluice-http run build",
+    "build:native": "pnpm --filter @capataina/sluice run build:native",
+    "build": "pnpm --filter @capataina/sluice run build",
     "test": "pnpm --filter sluice-integration-tests run test",
     "test:compat": "pnpm --filter sluice-crawlee-compat run test",
-    "typecheck": "pnpm --filter sluice-http run typecheck"
+    "typecheck": "pnpm --filter @capataina/sluice run typecheck"
   }
 }

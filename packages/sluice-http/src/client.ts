@@ -5,6 +5,7 @@ import type { CustomFetchOptions } from '@crawlee/http-client';
 import { BaseHttpClient, ResponseWithUrl } from '@crawlee/http-client';
 import type { SendRequestOptions } from '@crawlee/types';
 
+import { decodeNativeError, SluiceTransportError } from './errors.js';
 import { SessionLifecycleWatcher } from './lifecycle.js';
 import { buildNativeEngineConfig } from './native-config.js';
 import { SluiceTerminalBoard } from './terminal.js';
@@ -105,7 +106,11 @@ export class SluiceHttpClient extends BaseHttpClient {
         const nativeConfig = buildNativeEngineConfig(options);
 
         this.#streaming = options?.streaming ?? true;
-        this.#native = new nativeModule.SluiceNativeClient(nativeConfig);
+        try {
+            this.#native = new nativeModule.SluiceNativeClient(nativeConfig);
+        } catch (err) {
+            throw decodeNativeError(err);
+        }
         this.#lifecycle = new SessionLifecycleWatcher((sid) => {
             this.#native.retireSession(sid);
         });
@@ -148,9 +153,7 @@ export class SluiceHttpClient extends BaseHttpClient {
         const signal = options?.signal ?? request.signal;
 
         if (signal?.aborted) {
-            const err = new Error('The operation was aborted');
-            err.name = 'AbortError';
-            throw err;
+            throw new SluiceTransportError('ABORTED', 'The operation was aborted');
         }
 
         const headers: Array<{ name: string; value: string }> = [];
@@ -254,7 +257,7 @@ export class SluiceHttpClient extends BaseHttpClient {
                             }
                         } catch (err) {
                             signal?.removeEventListener('abort', onStreamAbort);
-                            controller.error(err);
+                            controller.error(decodeNativeError(err));
                         }
                     },
                     cancel() {
@@ -297,12 +300,10 @@ export class SluiceHttpClient extends BaseHttpClient {
                 url: nativeResp.finalUrl || request.url,
             });
         } catch (err) {
-            if (signal?.aborted || (err instanceof Error && err.message.includes('AbortError'))) {
-                const abortErr = new Error('The operation was aborted');
-                abortErr.name = 'AbortError';
-                throw abortErr;
+            if (signal?.aborted) {
+                throw new SluiceTransportError('ABORTED', 'The operation was aborted');
             }
-            throw err;
+            throw decodeNativeError(err);
         } finally {
             if (signal && onAbort) {
                 signal.removeEventListener('abort', onAbort);

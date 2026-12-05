@@ -51,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     body: None,
                     session_id: Some(session),
                     proxy_url: Some(proxy.url.clone()),
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: Some("chrome".into()),
                     ignore_tls_errors: None,
                     timeout_ms: Some(10_000),

@@ -30,21 +30,41 @@ pub fn redact_proxy_url(raw: &str) -> String {
     raw.to_string()
 }
 
-/// Canonical per-(origin, proxy_endpoint) congestion control key (credentials redacted).
+fn fnv1a_proxy_id(raw: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Canonical per-(origin, proxy_endpoint) congestion control key.
+///
+/// `proxy` stores the credential-redacted display string for telemetry/errors, while
+/// `proxy_id` hashes the full raw proxy URL so credential-distinguished rotating/sticky
+/// gateway sessions (`user-s1@gate` vs `user-s2@gate`) keep independent AIMD lanes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct LaneKey {
     pub origin: String,
     pub proxy: String,
+    #[serde(skip_serializing)]
+    proxy_id: u64,
 }
 
 impl LaneKey {
     pub fn new(origin: impl Into<String>, proxy: Option<&str>) -> Self {
-        Self {
-            origin: origin.into(),
-            proxy: proxy
-                .filter(|s| !s.is_empty())
-                .map(redact_proxy_url)
-                .unwrap_or_else(|| "direct".to_string()),
+        match proxy.filter(|s| !s.is_empty()) {
+            Some(raw) => Self {
+                origin: origin.into(),
+                proxy: redact_proxy_url(raw),
+                proxy_id: fnv1a_proxy_id(raw),
+            },
+            None => Self {
+                origin: origin.into(),
+                proxy: "direct".to_string(),
+                proxy_id: 0,
+            },
         }
     }
 }
@@ -353,8 +373,8 @@ impl AimdController {
         )
     }
 
-    /// Acquires a concurrency permit for `key`, respecting `cwnd` and any active `Retry-After`
-    /// cooldown while aborting promptly when `cancel` fires.
+    /// Acquires a concurrency permit for `key`, respecting `cwnd`, any active `Retry-After`
+    /// cooldown, and optional `max_queue_wait_ms` fail-fast cap while aborting promptly on `cancel`.
     ///
     /// INVARIANT: `notified` is registered and enabled BEFORE inspecting `lane.inner` so a
     /// concurrent permit release (`notify_waiters()`) between lock release and await can
@@ -365,6 +385,8 @@ impl AimdController {
         cancel: &CancellationToken,
     ) -> Result<LanePermit, SluiceError> {
         let lane = self.get_or_create_lane(&key);
+        let started = Instant::now();
+        let max_wait = self.config.max_queue_wait_ms.map(Duration::from_millis);
 
         loop {
             if cancel.is_cancelled() {
@@ -381,12 +403,30 @@ impl AimdController {
                 inner.last_touched = now;
                 let cd = inner.state.cooldown_remaining(now);
                 if !cd.is_zero() {
+                    if let Some(cap) = max_wait
+                        && (cd > cap || started.elapsed().saturating_add(cd) > cap)
+                    {
+                        return Err(SluiceError::LaneCooldown {
+                            origin: key.origin.clone(),
+                            proxy: key.proxy.clone(),
+                            retry_after_ms: cd.as_millis() as u64,
+                        });
+                    }
                     inner.queued += 1;
                     WaitAction::Cooldown(cd)
                 } else if inner.inflight < inner.state.cwnd {
                     inner.inflight += 1;
                     WaitAction::Granted
                 } else {
+                    if let Some(cap) = max_wait
+                        && started.elapsed() >= cap
+                    {
+                        return Err(SluiceError::LaneCooldown {
+                            origin: key.origin.clone(),
+                            proxy: key.proxy.clone(),
+                            retry_after_ms: cap.as_millis() as u64,
+                        });
+                    }
                     inner.queued += 1;
                     WaitAction::WaitSlot
                 }
@@ -409,14 +449,65 @@ impl AimdController {
                 }
                 WaitAction::WaitSlot => {
                     let _guard = QueueGuard { lane: &lane };
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(SluiceError::Aborted),
-                        _ = notified => {}
+                    if let Some(cap) = max_wait {
+                        let remaining = cap.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            return Err(SluiceError::LaneCooldown {
+                                origin: key.origin.clone(),
+                                proxy: key.proxy.clone(),
+                                retry_after_ms: cap.as_millis() as u64,
+                            });
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(SluiceError::Aborted),
+                            _ = tokio::time::sleep(remaining) => {
+                                return Err(SluiceError::LaneCooldown {
+                                    origin: key.origin.clone(),
+                                    proxy: key.proxy.clone(),
+                                    retry_after_ms: cap.as_millis() as u64,
+                                });
+                            }
+                            _ = notified => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(SluiceError::Aborted),
+                            _ = notified => {}
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// Returns `(origin_ready, origin_penalty)` for Origin-Aware P2C proxy selection.
+    ///
+    /// A proxy cooling down on `origin` (due to `429`, `503`, or WAF soft-block) returns
+    /// `origin_ready = false` with a steep penalty so new sessions / sessionless requests
+    /// automatically route around per-site blocks without avoiding that proxy on healthy sites.
+    pub fn lane_routing_penalty(&self, origin: &str, proxy_url: &str, now: Instant) -> (bool, f64) {
+        let key = LaneKey::new(origin, Some(proxy_url));
+        let Some(lane) = self.lanes.get(&key) else {
+            return (true, 0.0);
+        };
+        let inner = lane.value().inner.lock();
+        let cd = inner.state.cooldown_remaining(now);
+        if !cd.is_zero() {
+            return (false, 500_000.0 + cd.as_millis() as f64);
+        }
+        let cwnd_deficit = self
+            .config
+            .initial_concurrency_per_lane
+            .saturating_sub(inner.state.cwnd) as f64;
+        let streak_pen = (inner.state.consecutive_429_streak as f64) * 200.0;
+        let ttfb_pen = inner.state.ewma_ttfb_ms.unwrap_or(0.0) * 0.25;
+        let soft_pen = (inner.state.soft_blocks.min(10) as f64) * 100.0;
+        (
+            true,
+            cwnd_deficit * 150.0 + streak_pen + soft_pen + ttfb_pen,
+        )
     }
 
     pub fn record_success(&self, key: &LaneKey, status: u16, origin_ttfb_ms: f64) -> (bool, usize) {

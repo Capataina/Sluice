@@ -1,5 +1,9 @@
 import { createRequire } from 'node:module';
 
+import type { CookieJarOption, SessionCookieJarLike, SingleCookieJarLike } from './cookie-jar.js';
+import { isPublicSuffix, resolveCookieJarOption, SessionCookieJar } from './cookie-jar.js';
+import type { SluiceErrorCode, SluiceErrorMetadata } from './errors.js';
+import { decodeNativeError, SluiceTransportError } from './errors.js';
 import { buildNativeEngineConfig } from './native-config.js';
 import { SluiceTerminalBoard } from './terminal.js';
 import type {
@@ -8,6 +12,15 @@ import type {
     SluiceHttpClientOptions,
     TlsProfileName,
 } from './types.js';
+
+export { decodeNativeError, isPublicSuffix, SessionCookieJar, SluiceTransportError };
+export type {
+    CookieJarOption,
+    SessionCookieJarLike,
+    SingleCookieJarLike,
+    SluiceErrorCode,
+    SluiceErrorMetadata,
+};
 
 interface NativeStreamHandle {
     nextChunk(): Promise<Buffer | null>;
@@ -21,6 +34,8 @@ interface NativeStreamResponseHandle {
     sessionId: string;
     tlsProfile: string;
     proxyUrl?: string | null;
+    softBlockRule?: string | null;
+    sessionRetired: boolean;
     timings: RequestTimings;
     takeStream(): NativeStreamHandle | null;
 }
@@ -32,6 +47,7 @@ interface NativeRequestPayload {
     body?: Buffer;
     sessionId?: string;
     proxyUrl?: string;
+    excludeProxies?: string[];
     tlsProfileHint?: string;
     ignoreTlsErrors?: boolean;
     timeoutMs?: number;
@@ -48,6 +64,8 @@ interface NativeClientHandle {
         sessionId: string;
         tlsProfile: string;
         proxyUrl?: string | null;
+        softBlockRule?: string | null;
+        sessionRetired: boolean;
         timings: RequestTimings;
     }>;
     sendStream(req: NativeRequestPayload): Promise<NativeStreamResponseHandle>;
@@ -65,6 +83,33 @@ const nativeModule = require('../native/index.cjs') as {
 const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const ALLOWED_SCHEMES = new Set(['http:', 'https:']);
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const RETRYABLE_ERROR_CODES = new Set([
+    'PROXY_ERROR',
+    'PROXY_CIRCUIT_OPEN',
+    'LANE_COOLDOWN',
+    'TRANSPORT_ERROR',
+]);
+// Private symbol keeps anonymous traffic completely outside the caller string `sessionId` namespace.
+const ANONYMOUS_SESSION_KEY = Symbol('sluice-anonymous-session');
+
+export interface SluiceFetchOptions extends Omit<SluiceHttpClientOptions, 'logger'> {
+    /**
+     * Automatic idempotent failover retries (default: `0`). On proxy errors, `502`/`503`/`429`,
+     * or WAF soft-blocks, Origin-Aware P2C automatically steers retries onto a clean proxy.
+     */
+    retries?: number;
+    /**
+     * Optional per-session RFC 6265 cookie jar (`true` enables Sluice's built-in jar, or pass
+     * a `() => new toughCookie.CookieJar()` factory / single jar instance).
+     */
+    cookieJar?: CookieJarOption;
+    /**
+     * If `true`, throws `SluiceTransportError` (`code: 'SOFT_BLOCKED'`) when a response matches
+     * a soft-block rule after exhausting retries (default: `false`, returning the response).
+     */
+    throwOnSoftBlock?: boolean;
+}
 
 export interface SluiceFetchInit extends RequestInit {
     sessionId?: string;
@@ -73,6 +118,8 @@ export interface SluiceFetchInit extends RequestInit {
     ignoreTlsErrors?: boolean;
     timeoutMs?: number;
     maxRedirects?: number;
+    /** Per-request override for automatic failover retry count. */
+    retries?: number;
 }
 
 export interface SluiceFetch {
@@ -83,16 +130,36 @@ export interface SluiceFetch {
     close(): Promise<void>;
 }
 
+function shouldUseCookiesForHop(
+    credentialsMode: RequestCredentials,
+    initialOrigin: string,
+    hopOrigin: string,
+): boolean {
+    if (credentialsMode === 'omit') return false;
+    if (credentialsMode === 'include') return true;
+    return hopOrigin === initialOrigin;
+}
+
 /**
  * Standalone WHATWG-style `fetch` adapter powered by Sluice's native Rust TLS pool,
- * session affinity router, backpressured streaming pump, and per-(origin, proxy) AIMD
- * pacer — zero `@crawlee/*` runtime dependency.
+ * Origin-Aware P2C proxy router, weighted browser profile mix, optional per-session cookie jar,
+ * smart failover retries, and per-(origin, proxy) AIMD pacer — zero `@crawlee/*` dependency.
  */
-export function createSluiceFetch(options?: Omit<SluiceHttpClientOptions, 'logger'>): SluiceFetch {
+export function createSluiceFetch(options?: SluiceFetchOptions): SluiceFetch {
     const nativeConfig = buildNativeEngineConfig(options);
 
     const streaming = options?.streaming ?? true;
-    const native = new nativeModule.SluiceNativeClient(nativeConfig);
+    const defaultRetries = Math.max(0, Math.floor(options?.retries ?? 0));
+    const throwOnSoftBlock = options?.throwOnSoftBlock ?? false;
+    const cookieJar: SessionCookieJarLike | undefined = resolveCookieJarOption(options?.cookieJar);
+
+    let native: NativeClientHandle;
+    try {
+        native = new nativeModule.SluiceNativeClient(nativeConfig);
+    } catch (err) {
+        throw decodeNativeError(err);
+    }
+
     const terminalBoard =
         options?.trace === 'terminal'
             ? new SluiceTerminalBoard(() => native.getMetrics(), {
@@ -103,54 +170,83 @@ export function createSluiceFetch(options?: Omit<SluiceHttpClientOptions, 'logge
 
     let seq = 0;
     let lastTimings: RequestTimings | undefined;
+    // Monotonic per-session generation counters prevent an in-flight response from writing
+    // stale Set-Cookie headers back into a session that was retired while the request ran.
+    const sessionGenerations = new Map<string | symbol, number>();
+    const currentSessionGen = (key: string | symbol): number => sessionGenerations.get(key) ?? 0;
+    const bumpAndClearSessionJar = (key: string | symbol): void => {
+        sessionGenerations.set(key, currentSessionGen(key) + 1);
+        cookieJar?.clearSession(key);
+    };
 
-    const sluiceFetch = async (input: string | URL | Request, init?: SluiceFetchInit): Promise<Response> => {
-        // Normalize into a single Request object (preserving Node `duplex: 'half'` for streaming uploads).
-        const normalizedReq =
-            input instanceof Request && init === undefined
-                ? input
-                : new Request(input instanceof Request ? input : input.toString(), init);
-
-        const redirectMode = init?.redirect ?? normalizedReq.redirect ?? 'follow';
-        const maxRedirects = init?.maxRedirects ?? 10;
-        const signal = init?.signal ?? normalizedReq.signal;
-
-        let currentUrl = normalizedReq.url;
-        let currentMethod = normalizedReq.method.toUpperCase();
-        const currentHeaders = new Headers(normalizedReq.headers);
-        let bodyBuf: Buffer | undefined;
-
-        if (currentMethod !== 'GET' && currentMethod !== 'HEAD' && normalizedReq.body !== null) {
-            const ab = await normalizedReq.arrayBuffer();
-            if (signal?.aborted) {
-                const err = new Error('The operation was aborted');
-                err.name = 'AbortError';
-                throw err;
-            }
-            if (ab.byteLength > 0) {
-                bodyBuf = Buffer.from(ab);
-            }
-        }
+    const executeWithRedirects = async (
+        initialUrl: string,
+        initialMethod: string,
+        initialHeaders: Headers,
+        initialBody: Buffer | undefined,
+        redirectMode: RequestRedirect,
+        credentialsMode: RequestCredentials,
+        maxRedirects: number,
+        signal: AbortSignal | undefined,
+        init: SluiceFetchInit | undefined,
+        excludeProxies: string[],
+    ): Promise<{
+        response: Response;
+        status: number;
+        softBlockRule: string | null;
+        sessionRetired: boolean;
+        proxyUrl: string | null;
+        finalUrl: string;
+        cancelStream?: () => void;
+    }> => {
+        const initialOrigin = new URL(initialUrl).origin;
+        let currentUrl = initialUrl;
+        let currentMethod = initialMethod;
+        const currentHeaders = new Headers(initialHeaders);
+        let bodyBuf = initialBody;
+        const sessionKey: string | symbol = init?.sessionId ? init.sessionId : ANONYMOUS_SESSION_KEY;
+        const startGen = currentSessionGen(sessionKey);
 
         for (let hops = 0; hops <= maxRedirects; hops++) {
             const parsed = new URL(currentUrl);
             if (!ALLOWED_SCHEMES.has(parsed.protocol)) {
-                throw new Error(`Unsupported URL scheme '${parsed.protocol}' for '${currentUrl}'`);
+                throw new SluiceTransportError(
+                    'INVALID_URL',
+                    `Unsupported URL scheme '${parsed.protocol}' for '${currentUrl}'`,
+                );
             }
             if (signal?.aborted) {
-                const err = new Error('The operation was aborted');
-                err.name = 'AbortError';
-                throw err;
+                throw new SluiceTransportError('ABORTED', 'The operation was aborted');
             }
 
             const hdrs: Array<{ name: string; value: string }> = [];
             currentHeaders.forEach((value, name) => hdrs.push({ name, value }));
+
+            const allowCookies =
+                cookieJar !== undefined &&
+                shouldUseCookiesForHop(credentialsMode, initialOrigin, parsed.origin);
+
+            if (allowCookies && !currentHeaders.has('cookie') && currentSessionGen(sessionKey) === startGen) {
+                const cookieStr = await cookieJar.getCookieStringForSession(currentUrl, sessionKey);
+                // Recheck abort signal after async cookie jar lookup before dispatching natively.
+                if (signal?.aborted) {
+                    throw new SluiceTransportError('ABORTED', 'The operation was aborted');
+                }
+                if (cookieStr && currentSessionGen(sessionKey) === startGen) {
+                    hdrs.push({ name: 'cookie', value: cookieStr });
+                }
+            }
 
             const requestId = signal ? `sf-${++seq}` : undefined;
             const onAbort = signal && requestId ? () => native.abortRequest(requestId) : undefined;
             if (signal && requestId && onAbort) {
                 native.registerAbortToken(requestId);
                 signal.addEventListener('abort', onAbort, { once: true });
+                if (signal.aborted) {
+                    native.abortRequest(requestId);
+                    signal.removeEventListener('abort', onAbort);
+                    throw new SluiceTransportError('ABORTED', 'The operation was aborted');
+                }
             }
 
             const payload: NativeRequestPayload = {
@@ -160,6 +256,7 @@ export function createSluiceFetch(options?: Omit<SluiceHttpClientOptions, 'logge
                 body: bodyBuf,
                 sessionId: init?.sessionId,
                 proxyUrl: init?.proxyUrl,
+                excludeProxies: excludeProxies.length > 0 ? [...excludeProxies] : undefined,
                 tlsProfileHint: init?.tlsProfile,
                 ignoreTlsErrors: init?.ignoreTlsErrors,
                 timeoutMs: init?.timeoutMs,
@@ -169,7 +266,10 @@ export function createSluiceFetch(options?: Omit<SluiceHttpClientOptions, 'logge
             try {
                 let status: number;
                 let finalUrl: string;
-                const respHeaders = new Headers();
+                let rawHeaders: Array<{ name: string; value: string }>;
+                let softBlockRule: string | null = null;
+                let sessionRetired = false;
+                let proxyUrl: string | null = null;
                 let streamHandle: NativeStreamHandle | null = null;
                 let bufferedBody: Buffer | null = null;
 
@@ -177,22 +277,58 @@ export function createSluiceFetch(options?: Omit<SluiceHttpClientOptions, 'logge
                     const sResp = await native.sendStream(payload);
                     status = sResp.status;
                     finalUrl = sResp.finalUrl || currentUrl;
+                    rawHeaders = sResp.headers;
+                    softBlockRule = sResp.softBlockRule ?? null;
+                    sessionRetired = sResp.sessionRetired;
+                    proxyUrl = sResp.proxyUrl ?? null;
                     lastTimings = sResp.timings;
-                    for (const { name, value } of sResp.headers) respHeaders.append(name, value);
                     streamHandle = sResp.takeStream();
                 } else {
                     const bResp = await native.send(payload);
                     status = bResp.status;
                     finalUrl = bResp.finalUrl || currentUrl;
+                    rawHeaders = bResp.headers;
+                    softBlockRule = bResp.softBlockRule ?? null;
+                    sessionRetired = bResp.sessionRetired;
+                    proxyUrl = bResp.proxyUrl ?? null;
                     lastTimings = bResp.timings;
-                    for (const { name, value } of bResp.headers) respHeaders.append(name, value);
                     bufferedBody = bResp.body;
+                }
+
+                if (sessionRetired && init?.sessionId) {
+                    bumpAndClearSessionJar(init.sessionId);
+                }
+
+                const respHeaders = new Headers();
+                const canWriteCookies =
+                    allowCookies && !sessionRetired && currentSessionGen(sessionKey) === startGen;
+                for (const { name, value } of rawHeaders) {
+                    respHeaders.append(name, value);
+                    if (canWriteCookies && name.toLowerCase() === 'set-cookie') {
+                        await cookieJar.setCookieForSession(value, currentUrl, sessionKey);
+                    }
                 }
 
                 const location = respHeaders.get('location');
                 if (REDIRECT_STATUSES.has(status) && location) {
                     if (redirectMode === 'manual') {
-                        return buildFinalResponse(status, respHeaders, finalUrl, hops > 0, streamHandle, bufferedBody, signal);
+                        return {
+                            response: buildFinalResponse(
+                                status,
+                                respHeaders,
+                                finalUrl,
+                                hops > 0,
+                                streamHandle,
+                                bufferedBody,
+                                signal,
+                            ),
+                            status,
+                            softBlockRule,
+                            sessionRetired,
+                            proxyUrl,
+                            finalUrl,
+                            cancelStream: streamHandle ? () => streamHandle.cancel() : undefined,
+                        };
                     }
                     streamHandle?.cancel();
                     if (redirectMode === 'error') {
@@ -222,14 +358,28 @@ export function createSluiceFetch(options?: Omit<SluiceHttpClientOptions, 'logge
                     continue;
                 }
 
-                return buildFinalResponse(status, respHeaders, finalUrl, hops > 0, streamHandle, bufferedBody, signal);
+                return {
+                    response: buildFinalResponse(
+                        status,
+                        respHeaders,
+                        finalUrl,
+                        hops > 0,
+                        streamHandle,
+                        bufferedBody,
+                        signal,
+                    ),
+                    status,
+                    softBlockRule,
+                    sessionRetired,
+                    proxyUrl,
+                    finalUrl,
+                    cancelStream: streamHandle ? () => streamHandle.cancel() : undefined,
+                };
             } catch (err) {
-                if (signal?.aborted || (err instanceof Error && err.message.includes('AbortError'))) {
-                    const abortErr = new Error('The operation was aborted');
-                    abortErr.name = 'AbortError';
-                    throw abortErr;
+                if (signal?.aborted) {
+                    throw new SluiceTransportError('ABORTED', 'The operation was aborted');
                 }
-                throw err;
+                throw decodeNativeError(err);
             } finally {
                 if (signal && onAbort) {
                     signal.removeEventListener('abort', onAbort);
@@ -240,7 +390,111 @@ export function createSluiceFetch(options?: Omit<SluiceHttpClientOptions, 'logge
         throw new Error(`Too many redirects (${maxRedirects})`);
     };
 
-    sluiceFetch.retireSession = (sessionId: string) => native.retireSession(sessionId);
+    const sluiceFetch = async (input: string | URL | Request, init?: SluiceFetchInit): Promise<Response> => {
+        const normalizedReq =
+            input instanceof Request && init === undefined
+                ? input
+                : new Request(input instanceof Request ? input : input.toString(), init);
+
+        const redirectMode = init?.redirect ?? normalizedReq.redirect ?? 'follow';
+        const credentialsMode: RequestCredentials =
+            init?.credentials ?? normalizedReq.credentials ?? 'same-origin';
+        const maxRedirects = init?.maxRedirects ?? 10;
+        const signal = init?.signal ?? normalizedReq.signal;
+        const initialUrl = normalizedReq.url;
+        const initialMethod = normalizedReq.method.toUpperCase();
+        const initialHeaders = new Headers(normalizedReq.headers);
+        let bodyBuf: Buffer | undefined;
+
+        if (initialMethod !== 'GET' && initialMethod !== 'HEAD' && normalizedReq.body !== null) {
+            const ab = await normalizedReq.arrayBuffer();
+            if (signal?.aborted) {
+                throw new SluiceTransportError('ABORTED', 'The operation was aborted');
+            }
+            if (ab.byteLength > 0) {
+                bodyBuf = Buffer.from(ab);
+            }
+        }
+
+        const requestedRetries = Math.max(0, Math.floor(init?.retries ?? defaultRetries));
+        const maxAttempts = IDEMPOTENT_METHODS.has(initialMethod) ? 1 + requestedRetries : 1;
+        const triedProxies: string[] = [];
+
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            const hasMoreAttempts = attempt + 1 < maxAttempts;
+            try {
+                const outcome = await executeWithRedirects(
+                    initialUrl,
+                    initialMethod,
+                    initialHeaders,
+                    bodyBuf,
+                    redirectMode,
+                    credentialsMode,
+                    maxRedirects,
+                    signal,
+                    init,
+                    triedProxies,
+                );
+
+                const isRetryableOutcome =
+                    outcome.softBlockRule !== null ||
+                    outcome.status === 429 ||
+                    outcome.status === 502 ||
+                    outcome.status === 503;
+
+                const canFailoverRetry =
+                    hasMoreAttempts &&
+                    isRetryableOutcome &&
+                    !signal?.aborted &&
+                    (!init?.sessionId || outcome.sessionRetired);
+
+                if (canFailoverRetry) {
+                    if (outcome.proxyUrl && !triedProxies.includes(outcome.proxyUrl)) {
+                        triedProxies.push(outcome.proxyUrl);
+                    }
+                    outcome.cancelStream?.();
+                    await outcome.response.body?.cancel().catch(() => {});
+                    continue;
+                }
+
+                if (throwOnSoftBlock && outcome.softBlockRule) {
+                    outcome.cancelStream?.();
+                    await outcome.response.body?.cancel().catch(() => {});
+                    throw new SluiceTransportError(
+                        'SOFT_BLOCKED',
+                        `Soft-block matched rule '${outcome.softBlockRule}' (HTTP ${outcome.status})`,
+                        {
+                            rule: outcome.softBlockRule,
+                            status: outcome.status,
+                            origin: new URL(outcome.finalUrl).origin,
+                            proxy: outcome.proxyUrl ?? undefined,
+                        },
+                    );
+                }
+
+                return outcome.response;
+            } catch (err) {
+                const decoded = decodeNativeError(err);
+                const isRetryableErr =
+                    decoded instanceof SluiceTransportError &&
+                    RETRYABLE_ERROR_CODES.has(decoded.code);
+                if (hasMoreAttempts && isRetryableErr && !signal?.aborted && !init?.sessionId) {
+                    if (decoded.proxy && !triedProxies.includes(decoded.proxy)) {
+                        triedProxies.push(decoded.proxy);
+                    }
+                    continue;
+                }
+                throw decoded;
+            }
+        }
+
+        throw new SluiceTransportError('TRANSPORT_ERROR', 'Exhausted all failover retry attempts');
+    };
+
+    sluiceFetch.retireSession = (sessionId: string) => {
+        bumpAndClearSessionJar(sessionId);
+        return native.retireSession(sessionId);
+    };
     sluiceFetch.getMetrics = () => native.getMetrics();
     sluiceFetch.getLastTimings = () => lastTimings;
     sluiceFetch.close = async () => {
@@ -282,7 +536,7 @@ function buildFinalResponse(
                     }
                 } catch (err) {
                     signal?.removeEventListener('abort', onAbort);
-                    controller.error(err);
+                    controller.error(decodeNativeError(err));
                 }
             },
             cancel() {
@@ -294,8 +548,8 @@ function buildFinalResponse(
         body = new Uint8Array(bufferedBody);
     }
 
-    const response = new Response(body, { status, headers });
-    Object.defineProperty(response, 'url', { value: url });
-    Object.defineProperty(response, 'redirected', { value: redirected });
-    return response;
+    const res = new Response(body, { status, headers });
+    Object.defineProperty(res, 'url', { value: url, configurable: true });
+    Object.defineProperty(res, 'redirected', { value: redirected, configurable: true });
+    return res;
 }

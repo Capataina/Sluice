@@ -7,7 +7,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use sluice_core::SluiceEngine;
 use sluice_core::coherence::CoherenceMode;
-use sluice_core::config::{AimdConfig, EngineConfig, TlsProfile};
+use sluice_core::config::{AimdConfig, EngineConfig, ProxyMode, TlsProfile, TlsProfileSelection};
 use sluice_core::error::SluiceError;
 use sluice_core::proxy_health::ProxyHealthState;
 use sluice_core::soft_block::{SoftBlockConfig, SoftBlockRule};
@@ -27,6 +27,7 @@ pub struct NativeAimdConfig {
     pub min_spike_floor_ms: Option<f64>,
     pub default_retry_after_ms: Option<u32>,
     pub max_retry_after_secs: Option<u32>,
+    pub max_queue_wait_ms: Option<u32>,
 }
 
 #[napi(object)]
@@ -52,10 +53,12 @@ pub struct NativeEngineConfig {
     pub estimated_shard_memory_kb: Option<u32>,
     pub pool_idle_timeout_secs: Option<u32>,
     pub default_tls_profile: Option<String>,
+    pub tls_profiles: Option<Vec<String>>,
     pub use_http2: Option<bool>,
     pub ignore_tls_errors: Option<bool>,
     pub extra_ca_pem: Option<String>,
     pub proxies: Option<Vec<String>>,
+    pub proxy_mode: Option<String>,
     pub header_coherence: Option<String>,
     pub soft_block: Option<NativeSoftBlockConfig>,
     pub aimd: Option<NativeAimdConfig>,
@@ -77,6 +80,7 @@ pub struct NativeRequest {
     pub body: Option<Buffer>,
     pub session_id: Option<String>,
     pub proxy_url: Option<String>,
+    pub exclude_proxies: Option<Vec<String>>,
     pub tls_profile_hint: Option<String>,
     pub ignore_tls_errors: Option<bool>,
     pub timeout_ms: Option<u32>,
@@ -284,6 +288,22 @@ impl SluiceNativeClient {
                 cfg.default_tls_profile =
                     TlsProfile::resolve_deterministic(Some(&p), "default", TlsProfile::Chrome136);
             }
+            if let Some(list) = c.tls_profiles {
+                if list.len() == 1 && list[0].eq_ignore_ascii_case("auto") {
+                    cfg.tls_profiles = Some(TlsProfileSelection::Auto);
+                } else {
+                    let mut parsed = Vec::with_capacity(list.len());
+                    for item in &list {
+                        let resolved = parse_concrete_profile(item).ok_or_else(|| {
+                            map_err(SluiceError::InvalidConfig(format!(
+                                "invalid tlsProfiles entry '{item}'"
+                            )))
+                        })?;
+                        parsed.push(resolved);
+                    }
+                    cfg.tls_profiles = Some(TlsProfileSelection::List(parsed));
+                }
+            }
             if let Some(v) = c.use_http2 {
                 cfg.use_http2 = v;
             }
@@ -296,12 +316,18 @@ impl SluiceNativeClient {
             if let Some(proxies) = c.proxies {
                 cfg.proxy_pool = proxies;
             }
+            if let Some(pm) = c.proxy_mode {
+                cfg.proxy_mode = ProxyMode::parse(&pm).ok_or_else(|| {
+                    map_err(SluiceError::InvalidConfig(format!(
+                        "invalid proxyMode '{pm}' (expected 'sticky' or 'rotating')"
+                    )))
+                })?;
+            }
             if let Some(mode) = c.header_coherence {
                 cfg.header_coherence = CoherenceMode::parse(&mode).ok_or_else(|| {
-                    Error::new(
-                        Status::InvalidArg,
-                        format!("invalid headerCoherence '{mode}' (expected 'off', 'warn', or 'enforce')"),
-                    )
+                    map_err(SluiceError::InvalidConfig(format!(
+                        "invalid headerCoherence '{mode}' (expected 'off', 'warn', or 'enforce')"
+                    )))
                 })?;
             }
             if let Some(sb) = c.soft_block {
@@ -369,6 +395,9 @@ impl SluiceNativeClient {
                 if let Some(v) = a.max_retry_after_secs {
                     aimd.max_retry_after_secs = v as u64;
                 }
+                if let Some(v) = a.max_queue_wait_ms {
+                    aimd.max_queue_wait_ms = Some(u64::from(v));
+                }
                 cfg.aimd = aimd;
             }
         }
@@ -420,6 +449,7 @@ impl SluiceNativeClient {
             body: req.body.map(|b| Bytes::from(b.to_vec())),
             session_id: req.session_id,
             proxy_url: req.proxy_url,
+            exclude_proxies: req.exclude_proxies.unwrap_or_default(),
             tls_profile_hint: req.tls_profile_hint,
             ignore_tls_errors: req.ignore_tls_errors,
             timeout_ms: req.timeout_ms.map(u64::from),
@@ -490,6 +520,7 @@ impl SluiceNativeClient {
             body: req.body.map(|b| Bytes::from(b.to_vec())),
             session_id: req.session_id,
             proxy_url: req.proxy_url,
+            exclude_proxies: req.exclude_proxies.unwrap_or_default(),
             tls_profile_hint: req.tls_profile_hint,
             ignore_tls_errors: req.ignore_tls_errors,
             timeout_ms: req.timeout_ms.map(u64::from),
@@ -617,10 +648,25 @@ impl SluiceNativeClient {
     }
 }
 
+fn parse_concrete_profile(raw: &str) -> Option<TlsProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chrome_131" | "chrome131" => Some(TlsProfile::Chrome131),
+        "chrome_136" | "chrome136" => Some(TlsProfile::Chrome136),
+        "chrome_142" | "chrome142" => Some(TlsProfile::Chrome142),
+        "firefox_133" | "firefox133" => Some(TlsProfile::Firefox133),
+        "firefox_136" | "firefox136" => Some(TlsProfile::Firefox136),
+        "firefox_144" | "firefox144" => Some(TlsProfile::Firefox144),
+        "safari" | "safari_18" | "safari18" => Some(TlsProfile::Safari18),
+        "edge" | "edge_136" | "edge136" => Some(TlsProfile::Edge136),
+        _ => None,
+    }
+}
+
 fn map_err(err: SluiceError) -> Error {
+    let encoded = err.encode_structured();
     match err {
-        SluiceError::InvalidConfig(msg) => Error::new(Status::InvalidArg, msg),
-        SluiceError::Aborted => Error::new(Status::Cancelled, "AbortError: request aborted"),
-        other => Error::new(Status::GenericFailure, other.to_string()),
+        SluiceError::InvalidConfig(_) => Error::new(Status::InvalidArg, encoded),
+        SluiceError::Aborted => Error::new(Status::Cancelled, encoded),
+        _ => Error::new(Status::GenericFailure, encoded),
     }
 }

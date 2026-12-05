@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::aimd::{AimdController, LaneKey, redact_proxy_url};
 use crate::coherence::apply_header_coherence;
-use crate::config::{EngineConfig, TlsProfile};
+use crate::config::{EngineConfig, ProxyMode, TlsProfile};
 use crate::error::SluiceError;
 use crate::pool::{ShardKey, ShardedTlsPool};
 use crate::proxy_health::ProxyHealthRegistry;
@@ -156,6 +156,14 @@ impl SluiceEngine {
         if cd.is_zero() {
             return Ok(());
         }
+        if let Some(cap_ms) = self.config.aimd.max_queue_wait_ms
+            && cd > Duration::from_millis(cap_ms)
+        {
+            return Err(SluiceError::ProxyCircuitOpen {
+                proxy: redact_proxy_url(proxy),
+                retry_after_ms: cd.as_millis() as u64,
+            });
+        }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -166,7 +174,8 @@ impl SluiceEngine {
         }
     }
 
-    fn resolve_session_identity(&self, req: &TransportRequest) -> ResolvedIdentity {
+    fn resolve_session_identity(&self, origin: &str, req: &TransportRequest) -> ResolvedIdentity {
+        let now = Instant::now();
         if let Some(explicit_sid) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
             // Fast path: already-bound session keeps its immutable (proxy, profile, gen) forever.
             if let Some(existing) = self.sessions.get(explicit_sid) {
@@ -178,30 +187,32 @@ impl SluiceEngine {
                     tls_profile: existing.tls_profile,
                 };
             }
-            // On session birth: explicit per-request proxy wins; otherwise pick via health-weighted P2C.
+            // On session birth: explicit per-request proxy wins; otherwise Origin-Aware P2C.
             let chosen_proxy = req
                 .proxy_url
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| {
-                    if self.config.proxy_pool.is_empty() {
+                    let candidates =
+                        filter_excluded_proxies(&self.config.proxy_pool, &req.exclude_proxies);
+                    if candidates.is_empty() {
                         None
                     } else {
                         let seed = fnv1a_64(explicit_sid.as_bytes())
                             ^ self.p2c_seq.fetch_add(1, Ordering::Relaxed);
-                        self.proxy_health.select_proxy_p2c(
-                            &self.config.proxy_pool,
-                            seed,
-                            Instant::now(),
-                        )
+                        self.proxy_health
+                            .select_proxy_p2c_with_lane(&candidates, seed, now, |p| {
+                                self.aimd.lane_routing_penalty(origin, p, now)
+                            })
                     }
                 });
+            let default_profile = self.config.resolve_default_profile(explicit_sid);
             let binding = self.sessions.resolve_or_bind(
                 explicit_sid,
                 chosen_proxy.as_deref(),
                 req.tls_profile_hint.as_deref(),
-                self.config.default_tls_profile,
+                default_profile,
             );
             ResolvedIdentity {
                 session_scope: explicit_sid.to_string(),
@@ -211,27 +222,30 @@ impl SluiceEngine {
                 tls_profile: binding.tls_profile,
             }
         } else {
+            let seq = self.p2c_seq.fetch_add(1, Ordering::Relaxed);
             let proxy = req
                 .proxy_url
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| {
-                    if self.config.proxy_pool.is_empty() {
+                    let candidates =
+                        filter_excluded_proxies(&self.config.proxy_pool, &req.exclude_proxies);
+                    if candidates.is_empty() {
                         None
                     } else {
-                        let seed = self.p2c_seq.fetch_add(1, Ordering::Relaxed);
-                        self.proxy_health.select_proxy_p2c(
-                            &self.config.proxy_pool,
-                            seed,
-                            Instant::now(),
-                        )
+                        self.proxy_health
+                            .select_proxy_p2c_with_lane(&candidates, seq, now, |p| {
+                                self.aimd.lane_routing_penalty(origin, p, now)
+                            })
                     }
                 });
+            let seed_key = format!("__sessionless__:{seq}");
+            let default_profile = self.config.resolve_default_profile(&seed_key);
             let profile = TlsProfile::resolve_deterministic(
                 req.tls_profile_hint.as_deref(),
-                "__sessionless__",
-                self.config.default_tls_profile,
+                &seed_key,
+                default_profile,
             );
             ResolvedIdentity {
                 session_scope: "__sessionless__".to_string(),
@@ -377,8 +391,8 @@ impl SluiceEngine {
     ) -> Result<TransportResponse, SluiceError> {
         let origin = extract_origin(&req.url)?;
 
-        // 1. Identity Stamp (Law #1): bind explicit sessions immutably (with P2C birth routing).
-        let identity = self.resolve_session_identity(&req);
+        // 1. Identity Stamp (Law #1): bind explicit sessions immutably (with Origin-Aware P2C).
+        let identity = self.resolve_session_identity(&origin, &req);
 
         let lane_key = LaneKey::new(origin.clone(), identity.effective_proxy.as_deref());
         self.enforce_header_coherence(&origin, &lane_key, identity.tls_profile, &mut req);
@@ -416,6 +430,8 @@ impl SluiceEngine {
             session_generation: identity.session_generation,
             ignore_tls_errors: ignore_tls,
             use_http2: self.config.use_http2,
+            rotating_ephemeral: !identity.explicit_session
+                && self.config.proxy_mode == ProxyMode::Rotating,
         };
         let lease = self
             .pool
@@ -444,6 +460,19 @@ impl SluiceEngine {
         let (status, resp_headers, body, final_url, timings, (soft_block_rule, session_retired)) =
             match exec_res {
                 Ok(ok) => ok,
+                Err(SluiceError::ProxyAuthFailed { proxy }) => {
+                    if let Some(raw_proxy) = identity.effective_proxy.as_deref() {
+                        self.proxy_health.record_fault(raw_proxy, Instant::now());
+                    }
+                    self.telemetry.record_proxy_error();
+                    self.telemetry.emit_event(
+                        "proxy_auth_failed",
+                        &origin,
+                        &proxy,
+                        "proxy authentication failed".to_string(),
+                    );
+                    return Err(SluiceError::ProxyAuthFailed { proxy });
+                }
                 Err(SluiceError::ProxyError { proxy, message }) => {
                     if let Some(raw_proxy) = identity.effective_proxy.as_deref() {
                         self.proxy_health.record_fault(raw_proxy, Instant::now());
@@ -551,7 +580,7 @@ impl SluiceEngine {
     ) -> Result<StreamingTransportResponse, SluiceError> {
         let origin = extract_origin(&req.url)?;
 
-        let identity = self.resolve_session_identity(&req);
+        let identity = self.resolve_session_identity(&origin, &req);
 
         let lane_key = LaneKey::new(origin.clone(), identity.effective_proxy.as_deref());
         self.enforce_header_coherence(&origin, &lane_key, identity.tls_profile, &mut req);
@@ -586,6 +615,8 @@ impl SluiceEngine {
             session_generation: identity.session_generation,
             ignore_tls_errors: ignore_tls,
             use_http2: self.config.use_http2,
+            rotating_ephemeral: !identity.explicit_session
+                && self.config.proxy_mode == ProxyMode::Rotating,
         };
         let lease = self
             .pool
@@ -603,6 +634,19 @@ impl SluiceEngine {
 
         let (status, resp_headers, final_url, timings, chunks) = match exec_res {
             Ok(ok) => ok,
+            Err(SluiceError::ProxyAuthFailed { proxy }) => {
+                if let Some(raw_proxy) = identity.effective_proxy.as_deref() {
+                    self.proxy_health.record_fault(raw_proxy, Instant::now());
+                }
+                self.telemetry.record_proxy_error();
+                self.telemetry.emit_event(
+                    "proxy_auth_failed",
+                    &origin,
+                    &proxy,
+                    "proxy authentication failed".to_string(),
+                );
+                return Err(SluiceError::ProxyAuthFailed { proxy });
+            }
             Err(SluiceError::ProxyError { proxy, message }) => {
                 if let Some(raw_proxy) = identity.effective_proxy.as_deref() {
                     self.proxy_health.record_fault(raw_proxy, Instant::now());
@@ -659,6 +703,28 @@ impl SluiceEngine {
     }
 }
 
+fn filter_excluded_proxies(pool: &[String], excluded: &[String]) -> Vec<String> {
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    if excluded.is_empty() {
+        return pool.to_vec();
+    }
+    let filtered: Vec<String> = pool
+        .iter()
+        .filter(|p| {
+            let redacted = redact_proxy_url(p);
+            !excluded.iter().any(|ex| ex == *p || ex == &redacted)
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        pool.to_vec()
+    } else {
+        filtered
+    }
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
@@ -709,6 +775,7 @@ mod integration_tests {
             body: None,
             session_id: Some(session.into()),
             proxy_url: Some(proxy),
+            exclude_proxies: Vec::new(),
             tls_profile_hint: profile.map(str::to_string),
             ignore_tls_errors: None,
             timeout_ms: Some(10_000),
@@ -1050,6 +1117,7 @@ mod integration_tests {
                     body: None,
                     session_id: None,
                     proxy_url: Some(p0.clone()),
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: None,
                     ignore_tls_errors: None,
                     timeout_ms: Some(5_000),
@@ -1069,6 +1137,7 @@ mod integration_tests {
                     body: None,
                     session_id: None,
                     proxy_url: Some(p1.clone()),
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: None,
                     ignore_tls_errors: None,
                     timeout_ms: Some(5_000),
@@ -1094,6 +1163,7 @@ mod integration_tests {
                     body: None,
                     session_id: None,
                     proxy_url: Some(p1),
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: None,
                     ignore_tls_errors: None,
                     timeout_ms: Some(50),
@@ -1364,6 +1434,7 @@ mod integration_tests {
                     body: None,
                     session_id: Some("s-cb".into()),
                     proxy_url: Some(p0),
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: None,
                     ignore_tls_errors: None,
                     timeout_ms: Some(40),
@@ -1422,6 +1493,7 @@ mod integration_tests {
                     body: None,
                     session_id: Some("s-warn".into()),
                     proxy_url: Some(proxy.clone()),
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: Some("chrome_136".into()),
                     ignore_tls_errors: None,
                     timeout_ms: Some(10_000),
@@ -1465,6 +1537,7 @@ mod integration_tests {
                     body: None,
                     session_id: Some("s-chrome-heal".into()),
                     proxy_url: Some(proxy.clone()),
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: Some("chrome_136".into()),
                     ignore_tls_errors: None,
                     timeout_ms: Some(10_000),
@@ -1501,6 +1574,7 @@ mod integration_tests {
                     body: None,
                     session_id: Some("s-ff-heal".into()),
                     proxy_url: Some(proxy),
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: Some("firefox_136".into()),
                     ignore_tls_errors: None,
                     timeout_ms: Some(10_000),
@@ -1726,6 +1800,7 @@ mod integration_tests {
                         body: None,
                         session_id: Some(sid.clone()),
                         proxy_url: None,
+                        exclude_proxies: Vec::new(),
                         tls_profile_hint: None,
                         ignore_tls_errors: None,
                         timeout_ms: Some(10_000),
@@ -1748,6 +1823,7 @@ mod integration_tests {
                         body: None,
                         session_id: Some(sid),
                         proxy_url: None,
+                        exclude_proxies: Vec::new(),
                         tls_profile_hint: None,
                         ignore_tls_errors: None,
                         timeout_ms: Some(10_000),
@@ -1805,6 +1881,7 @@ mod integration_tests {
                     body: None,
                     session_id: Some("s-goaway".into()),
                     proxy_url: None,
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: Some("chrome_136".into()),
                     ignore_tls_errors: None,
                     timeout_ms: Some(10_000),
@@ -1829,6 +1906,7 @@ mod integration_tests {
                     body: None,
                     session_id: Some("s-goaway".into()),
                     proxy_url: None,
+                    exclude_proxies: Vec::new(),
                     tls_profile_hint: Some("chrome_136".into()),
                     ignore_tls_errors: None,
                     timeout_ms: Some(10_000),
@@ -1907,5 +1985,270 @@ mod integration_tests {
         // Late soft-block from generation 1 must NOT retire generation 2.
         assert!(reg.retire_if_generation("s-race", b1.generation).is_none());
         assert!(reg.is_generation_active("s-race", b2.generation));
+    }
+
+    #[tokio::test]
+    async fn v12_origin_aware_p2c_routes_around_per_site_block_while_preserving_healthy_site() {
+        use crate::soft_block::SoftBlockConfig;
+
+        let sim = Simulator::start(SimConfig {
+            proxy_count: 2,
+            origin_count: 2,
+            hot_origin_count: 0,
+            min_connect_ms: 3,
+            max_connect_ms: 3,
+            seed: 121,
+            origin_config: OriginScenarioConfig {
+                scenario: FaultScenario::Clean,
+                base_ttfb_ms: 1,
+                ..OriginScenarioConfig::default()
+            },
+        })
+        .await
+        .expect("sim start");
+        let manifest = sim.manifest();
+        let pool: Vec<String> = manifest.proxies.iter().map(|p| p.url.clone()).collect();
+        let o0 = manifest.origins[0].base_url.clone();
+        let o1 = manifest.origins[1].base_url.clone();
+
+        let engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            proxy_pool: pool.clone(),
+            soft_block: SoftBlockConfig {
+                enabled: true,
+                cooldown_ms: Some(5_000),
+                ..SoftBlockConfig::default()
+            },
+            ..EngineConfig::default()
+        })
+        .expect("engine init");
+
+        // Trigger a 5s soft-block cooldown ONLY on (origin0, proxy0).
+        let sb = engine
+            .send(
+                test_req(
+                    format!("{o0}/soft-block?provider=cloudflare&status=200"),
+                    pool[0].clone(),
+                    "s-burnt-o0",
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("soft-block ok");
+        assert_eq!(sb.soft_block_rule.as_deref(), Some("cloudflare_challenge"));
+
+        // New requests to origin0 (both new sessions & sessionless) MUST steer onto proxy1!
+        for i in 0..6 {
+            let sid = format!("s-fresh-o0-{i}");
+            let r = engine
+                .send(
+                    TransportRequest {
+                        url: format!("{o0}/echo"),
+                        method: "GET".into(),
+                        headers: vec![],
+                        body: None,
+                        session_id: Some(sid),
+                        proxy_url: None,
+                        exclude_proxies: Vec::new(),
+                        tls_profile_hint: None,
+                        ignore_tls_errors: None,
+                        timeout_ms: Some(2_000),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("origin0 routed to clean proxy1");
+            assert_eq!(
+                r.proxy_url.as_deref(),
+                Some(pool[1].as_str()),
+                "origin0 must route around cooled-down proxy0 onto clean proxy1"
+            );
+        }
+
+        // Meanwhile, proxy0 is still 100% healthy for origin1! Make proxy0 faster than proxy1
+        // so P2C actively selects proxy0 for origin1.
+        engine.proxy_health.record_success(&pool[0], Some(2.0));
+        engine.proxy_health.record_success(&pool[1], Some(80.0));
+        let r_o1 = engine
+            .send(
+                TransportRequest {
+                    url: format!("{o1}/echo"),
+                    method: "GET".into(),
+                    headers: vec![],
+                    body: None,
+                    session_id: Some("s-healthy-o1".into()),
+                    proxy_url: None,
+                    exclude_proxies: Vec::new(),
+                    tls_profile_hint: None,
+                    ignore_tls_errors: None,
+                    timeout_ms: Some(2_000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("origin1 ok");
+        assert_eq!(
+            r_o1.proxy_url.as_deref(),
+            Some(pool[0].as_str()),
+            "origin1 must still happily use proxy0 even while (origin0, proxy0) is cooled down"
+        );
+    }
+
+    #[tokio::test]
+    async fn v12_auto_tls_profile_mix_max_queue_wait_fail_fast_and_rotating_proxy_mode() {
+        use crate::config::TlsProfileSelection;
+        use std::collections::HashSet;
+
+        let sim = Simulator::start(SimConfig {
+            proxy_count: 1,
+            origin_count: 1,
+            hot_origin_count: 0,
+            min_connect_ms: 2,
+            max_connect_ms: 2,
+            seed: 122,
+            origin_config: OriginScenarioConfig {
+                scenario: FaultScenario::Clean,
+                base_ttfb_ms: 1,
+                ..OriginScenarioConfig::default()
+            },
+        })
+        .await
+        .expect("sim start");
+        let manifest = sim.manifest();
+        let o0 = manifest.origins[0].base_url.clone();
+        let p0 = manifest.proxies[0].url.clone();
+
+        // 1. Auto weighted browser profile mix produces diverse real JA4s with 0 drift.
+        let auto_engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            tls_profiles: Some(TlsProfileSelection::Auto),
+            ..EngineConfig::default()
+        })
+        .expect("auto engine");
+
+        let mut seen_profiles = HashSet::new();
+        for i in 0..16 {
+            let sid = format!("auto-s-{i}");
+            let r1 = auto_engine
+                .send(
+                    test_req(format!("{o0}/echo"), p0.clone(), &sid, None),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("auto r1");
+            let r2 = auto_engine
+                .send(
+                    test_req(format!("{o0}/echo"), p0.clone(), &sid, None),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("auto r2");
+            assert_eq!(
+                r1.tls_profile, r2.tls_profile,
+                "auto profile must lock per session"
+            );
+            seen_profiles.insert(r1.tls_profile);
+        }
+        assert!(
+            seen_profiles.len() >= 3,
+            "Auto mix across 16 sessions should span >=3 browser profiles, got: {seen_profiles:?}"
+        );
+        assert_eq!(sim.stats().ja4_drift_violations, 0);
+        assert_eq!(sim.stats().h2_drift_violations, 0);
+
+        // 2. max_queue_wait_ms fails fast with LaneCooldown instead of blocking on long Retry-After.
+        let fast_fail_engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            aimd: AimdConfig {
+                max_queue_wait_ms: Some(150),
+                ..AimdConfig::default()
+            },
+            ..EngineConfig::default()
+        })
+        .expect("fast fail engine");
+        let lane = LaneKey::new(o0.clone(), Some(&p0));
+        fast_fail_engine
+            .aimd
+            .record_rate_limit(&lane, 429, Some("10"), false);
+
+        let t0 = Instant::now();
+        let err = fast_fail_engine
+            .send(
+                test_req(format!("{o0}/echo"), p0.clone(), "s-ff", None),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("must fail fast with LaneCooldown");
+        assert!(matches!(err, SluiceError::LaneCooldown { .. }));
+        assert_eq!(err.error_code(), "LANE_COOLDOWN");
+        assert!(t0.elapsed() < Duration::from_millis(120));
+
+        // 3. ProxyMode::Rotating disables idle connection reuse for sessionless traffic only.
+        let rotating_engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            proxy_mode: ProxyMode::Rotating,
+            ..EngineConfig::default()
+        })
+        .expect("rotating engine");
+        let hs_before = sim.stats().tls_handshakes_total;
+        for _ in 0..3 {
+            let r = rotating_engine
+                .send(
+                    TransportRequest {
+                        url: format!("{o0}/echo"),
+                        method: "GET".into(),
+                        headers: vec![],
+                        body: None,
+                        session_id: None,
+                        proxy_url: Some(p0.clone()),
+                        exclude_proxies: Vec::new(),
+                        tls_profile_hint: Some("chrome_136".into()),
+                        ignore_tls_errors: None,
+                        timeout_ms: Some(5_000),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("rotating sessionless ok");
+            assert_eq!(r.status, 200);
+        }
+        let hs_after = sim.stats().tls_handshakes_total;
+        assert_eq!(
+            hs_after - hs_before,
+            3,
+            "ProxyMode::Rotating must open a fresh connection on every sessionless request"
+        );
+    }
+
+    #[test]
+    fn v12_credential_distinguished_proxy_routes_keep_isolated_lanes_and_redacted_telemetry() {
+        let ctrl = AimdController::new(AimdConfig::default());
+        let reg = ProxyHealthRegistry::new();
+        let now = Instant::now();
+        let (u1, u2, pw) = ("sess_alpha", "sess_beta", "tok_value");
+        let p1 = format!("http://{u1}:{pw}@gate.sluice.test:7000");
+        let p2 = format!("http://{u2}:{pw}@gate.sluice.test:7000");
+
+        // Rate-limiting p1 on origin A must NOT mark p2 unavailable on origin A.
+        let k1 = LaneKey::new("https://origin-a.test", Some(&p1));
+        ctrl.record_rate_limit(&k1, 429, Some("10"), false);
+
+        let (ready1, _) = ctrl.lane_routing_penalty("https://origin-a.test", &p1, now);
+        let (ready2, _) = ctrl.lane_routing_penalty("https://origin-a.test", &p2, now);
+        assert!(!ready1, "rate-limited credential route p1 must cool down");
+        assert!(
+            ready2,
+            "sibling credential route p2 on same gateway host must remain ready"
+        );
+
+        // Proxy health also isolates p1 vs p2 while redacting credentials from snapshots.
+        reg.record_fault(&p1, now);
+        reg.record_fault(&p1, now);
+        assert!(reg.cooldown_remaining(&p1, now) > Duration::ZERO);
+        assert_eq!(reg.cooldown_remaining(&p2, now), Duration::ZERO);
+        for snap in reg.snapshots() {
+            assert!(!snap.proxy.contains(u1) && !snap.proxy.contains(pw));
+        }
     }
 }
