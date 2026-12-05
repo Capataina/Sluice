@@ -113,7 +113,7 @@ async function main() {
         ? SCENARIOS.filter((s) => opts.scenarios.includes(s.id))
         : SCENARIOS;
 
-    const runId = `v0.1-${opts.scale}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
+    const runId = `v1.1-${opts.scale}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
     const runDir = join(RESULTS_ROOT, runId);
     mkdirSync(runDir, { recursive: true });
 
@@ -192,10 +192,15 @@ async function main() {
                     const clientRes = JSON.parse(readFileSync(resultOut, 'utf8'));
                     const simStats = await (await fetch(`${manifest.admin_url}/stats`)).json();
 
-                    // Hard invariant gate: Sluice must NEVER emit a mid-session JA4 switch.
+                    // Hard invariant gate: Sluice must NEVER emit a mid-session JA4 or H2 Akamai switch.
                     if (candidate === 'sluice' && simStats.ja4_drift_violations > 0) {
                         throw new Error(
                             `FAIL: Sluice recorded ${simStats.ja4_drift_violations} server-side JA4 drift violations in ${sc.id}!`,
+                        );
+                    }
+                    if (candidate === 'sluice' && (simStats.h2_drift_violations ?? 0) > 0) {
+                        throw new Error(
+                            `FAIL: Sluice recorded ${simStats.h2_drift_violations} server-side H2 Akamai drift violations in ${sc.id}!`,
                         );
                     }
 
@@ -264,6 +269,8 @@ async function main() {
                     el_lag_p99_ms: Number(median(repeatRuns.map((x) => x.client.el_lag_p99_ms)).toFixed(2)),
                     ja4_drift_violations: Math.max(...repeatRuns.map((x) => x.server.ja4_drift_violations)),
                     distinct_ja4_hashes: repeatRuns[0].server.distinct_ja4_hashes,
+                    h2_drift_violations: Math.max(...repeatRuns.map((x) => x.server.h2_drift_violations ?? 0)),
+                    distinct_h2_fingerprints: repeatRuns[0].server.distinct_h2_fingerprints ?? [],
                     warm_reuse_ratio:
                         candidate === 'sluice'
                             ? Number(

@@ -1,14 +1,17 @@
 pub mod aimd;
+pub mod coherence;
 pub mod config;
 pub mod error;
 pub mod pool;
 pub mod proxy_health;
 pub mod session;
+pub mod soft_block;
 pub mod stopwatch;
 pub mod substrate;
 pub mod telemetry;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
@@ -16,11 +19,13 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::aimd::{AimdController, LaneKey, redact_proxy_url};
+use crate::coherence::apply_header_coherence;
 use crate::config::{EngineConfig, TlsProfile};
 use crate::error::SluiceError;
 use crate::pool::{ShardKey, ShardedTlsPool};
 use crate::proxy_health::ProxyHealthRegistry;
 use crate::session::SessionRegistry;
+use crate::soft_block::classify_soft_block;
 use crate::substrate::{
     StreamingTransportResponse, TransportRequest, TransportResponse, WreqShardHandle,
 };
@@ -38,7 +43,16 @@ pub struct SluiceEngine {
     proxy_health: Arc<ProxyHealthRegistry>,
     pool: Arc<ShardedTlsPool<WreqShardHandle>>,
     telemetry: Arc<TelemetryHub>,
+    p2c_seq: AtomicU64,
     ticker_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
+}
+
+struct ResolvedIdentity {
+    session_scope: String,
+    session_generation: u64,
+    explicit_session: bool,
+    effective_proxy: Option<String>,
+    tls_profile: TlsProfile,
 }
 
 impl SluiceEngine {
@@ -61,6 +75,7 @@ impl SluiceEngine {
             proxy_health,
             pool,
             telemetry,
+            p2c_seq: AtomicU64::new(1),
             ticker_task: parking_lot::Mutex::new(None),
         });
 
@@ -151,23 +166,135 @@ impl SluiceEngine {
         }
     }
 
+    fn resolve_session_identity(&self, req: &TransportRequest) -> ResolvedIdentity {
+        if let Some(explicit_sid) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
+            // Fast path: already-bound session keeps its immutable (proxy, profile, gen) forever.
+            if let Some(existing) = self.sessions.get(explicit_sid) {
+                return ResolvedIdentity {
+                    session_scope: explicit_sid.to_string(),
+                    session_generation: existing.generation,
+                    explicit_session: true,
+                    effective_proxy: existing.proxy_url,
+                    tls_profile: existing.tls_profile,
+                };
+            }
+            // On session birth: explicit per-request proxy wins; otherwise pick via health-weighted P2C.
+            let chosen_proxy = req
+                .proxy_url
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if self.config.proxy_pool.is_empty() {
+                        None
+                    } else {
+                        let seed = fnv1a_64(explicit_sid.as_bytes())
+                            ^ self.p2c_seq.fetch_add(1, Ordering::Relaxed);
+                        self.proxy_health.select_proxy_p2c(
+                            &self.config.proxy_pool,
+                            seed,
+                            Instant::now(),
+                        )
+                    }
+                });
+            let binding = self.sessions.resolve_or_bind(
+                explicit_sid,
+                chosen_proxy.as_deref(),
+                req.tls_profile_hint.as_deref(),
+                self.config.default_tls_profile,
+            );
+            ResolvedIdentity {
+                session_scope: explicit_sid.to_string(),
+                session_generation: binding.generation,
+                explicit_session: true,
+                effective_proxy: binding.proxy_url,
+                tls_profile: binding.tls_profile,
+            }
+        } else {
+            let proxy = req
+                .proxy_url
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if self.config.proxy_pool.is_empty() {
+                        None
+                    } else {
+                        let seed = self.p2c_seq.fetch_add(1, Ordering::Relaxed);
+                        self.proxy_health.select_proxy_p2c(
+                            &self.config.proxy_pool,
+                            seed,
+                            Instant::now(),
+                        )
+                    }
+                });
+            let profile = TlsProfile::resolve_deterministic(
+                req.tls_profile_hint.as_deref(),
+                "__sessionless__",
+                self.config.default_tls_profile,
+            );
+            ResolvedIdentity {
+                session_scope: "__sessionless__".to_string(),
+                session_generation: 0,
+                explicit_session: false,
+                effective_proxy: proxy,
+                tls_profile: profile,
+            }
+        }
+    }
+
+    fn enforce_header_coherence(
+        &self,
+        origin: &str,
+        lane_key: &LaneKey,
+        tls_profile: TlsProfile,
+        req: &mut TransportRequest,
+    ) {
+        let (report, rewritten) =
+            apply_header_coherence(tls_profile, &req.headers, self.config.header_coherence);
+        if !report.is_clean() {
+            self.telemetry.record_coherence_warning();
+            self.telemetry.emit_event(
+                "coherence_mismatch",
+                origin,
+                lane_key.proxy.as_str(),
+                format!(
+                    "profile={} mode={:?} violations={}",
+                    tls_profile.as_str(),
+                    self.config.header_coherence,
+                    report.violations.join("; ")
+                ),
+            );
+        }
+        if let Some(clean_headers) = rewritten {
+            req.headers = clean_headers;
+        }
+    }
+
     fn record_response_feedback(
         &self,
         origin: &str,
         lane_key: &LaneKey,
-        effective_proxy: Option<&str>,
+        identity: &ResolvedIdentity,
         status: u16,
         resp_headers: &[(String, String)],
         timings: &crate::stopwatch::RequestTimings,
-    ) {
-        if let Some(raw_proxy) = effective_proxy {
+    ) -> (Option<String>, bool) {
+        if let Some(raw_proxy) = identity.effective_proxy.as_deref() {
             if status == 407 {
                 self.proxy_health.record_fault(raw_proxy, Instant::now());
                 self.telemetry.record_proxy_error();
             } else {
-                self.proxy_health.record_success(raw_proxy);
+                let cold_setup_ms = if !timings.reused {
+                    Some(timings.connect_ms + timings.tls_ms)
+                } else {
+                    None
+                };
+                self.proxy_health.record_success(raw_proxy, cold_setup_ms);
             }
         }
+
+        let soft_block_rule = classify_soft_block(status, resp_headers, &self.config.soft_block);
 
         let mut tripped_tarpit = false;
         if status == 429 || status == 503 {
@@ -175,15 +302,38 @@ impl SluiceEngine {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
                 .map(|(_, v)| v.as_str());
-            let (cd, new_cwnd) = self
-                .aimd
-                .record_rate_limit(lane_key, status, retry_after_val);
+            let (cd, new_cwnd) = self.aimd.record_rate_limit(
+                lane_key,
+                status,
+                retry_after_val,
+                soft_block_rule.is_some(),
+            );
+            if soft_block_rule.is_some() {
+                self.telemetry.record_soft_block();
+            }
             self.telemetry.emit_event(
                 "rate_limit_backoff",
                 origin,
                 lane_key.proxy.as_str(),
                 format!(
                     "status={status} cooldown_ms={} new_cwnd={new_cwnd}",
+                    cd.as_millis()
+                ),
+            );
+        } else if let Some(rule_name) = &soft_block_rule {
+            let cd_override = self
+                .config
+                .soft_block
+                .cooldown_ms
+                .map(Duration::from_millis);
+            let (cd, new_cwnd) = self.aimd.record_soft_block(lane_key, status, cd_override);
+            self.telemetry.record_soft_block();
+            self.telemetry.emit_event(
+                "soft_block_backoff",
+                origin,
+                lane_key.proxy.as_str(),
+                format!(
+                    "rule={rule_name} status={status} cooldown_ms={} new_cwnd={new_cwnd}",
                     cd.as_millis()
                 ),
             );
@@ -207,49 +357,34 @@ impl SluiceEngine {
 
         self.telemetry
             .record_request(status, timings, tripped_tarpit);
+
+        let session_retired = if soft_block_rule.is_some()
+            && self.config.soft_block.retire_session_on_match
+            && identity.explicit_session
+        {
+            self.retire_session_generation(&identity.session_scope, identity.session_generation)
+        } else {
+            false
+        };
+
+        (soft_block_rule, session_retired)
     }
 
     async fn send_inner(
         self: &Arc<Self>,
-        req: TransportRequest,
+        mut req: TransportRequest,
         cancel: CancellationToken,
     ) -> Result<TransportResponse, SluiceError> {
         let origin = extract_origin(&req.url)?;
 
-        // 1. Identity Stamp (Law #1): bind explicit sessions immutably with generation tracking.
-        let (session_scope, session_generation, explicit_session, effective_proxy, tls_profile) =
-            if let Some(explicit_sid) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
-                let binding = self.sessions.resolve_or_bind(
-                    explicit_sid,
-                    req.proxy_url.as_deref(),
-                    req.tls_profile_hint.as_deref(),
-                    self.config.default_tls_profile,
-                );
-                (
-                    explicit_sid.to_string(),
-                    binding.generation,
-                    true,
-                    binding.proxy_url,
-                    binding.tls_profile,
-                )
-            } else {
-                let proxy = req
-                    .proxy_url
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let profile = TlsProfile::resolve_deterministic(
-                    req.tls_profile_hint.as_deref(),
-                    "__sessionless__",
-                    self.config.default_tls_profile,
-                );
-                ("__sessionless__".to_string(), 0, false, proxy, profile)
-            };
+        // 1. Identity Stamp (Law #1): bind explicit sessions immutably (with P2C birth routing).
+        let identity = self.resolve_session_identity(&req);
 
-        let lane_key = LaneKey::new(origin.clone(), effective_proxy.as_deref());
+        let lane_key = LaneKey::new(origin.clone(), identity.effective_proxy.as_deref());
+        self.enforce_header_coherence(&origin, &lane_key, identity.tls_profile, &mut req);
 
         // Enforce proxy-layer circuit-breaker cooldown BEFORE acquiring lane/dialing.
-        self.wait_proxy_circuit(effective_proxy.as_deref(), &cancel)
+        self.wait_proxy_circuit(identity.effective_proxy.as_deref(), &cancel)
             .await?;
 
         // 2. Lane Traffic Light: acquire per-(origin, proxy) AIMD permit respecting Retry-After.
@@ -262,10 +397,10 @@ impl SluiceEngine {
             Err(e) => return Err(e),
         };
 
-        if explicit_session
+        if identity.explicit_session
             && !self
                 .sessions
-                .is_generation_active(&session_scope, session_generation)
+                .is_generation_active(&identity.session_scope, identity.session_generation)
         {
             return Err(SluiceError::Aborted);
         }
@@ -275,10 +410,10 @@ impl SluiceEngine {
             .ignore_tls_errors
             .unwrap_or(self.config.ignore_tls_errors);
         let shard_key = ShardKey {
-            proxy_url: effective_proxy.clone(),
-            tls_profile,
-            session_scope: session_scope.clone(),
-            session_generation,
+            proxy_url: identity.effective_proxy.clone(),
+            tls_profile: identity.tls_profile,
+            session_scope: identity.session_scope.clone(),
+            session_generation: identity.session_generation,
             ignore_tls_errors: ignore_tls,
             use_http2: self.config.use_http2,
         };
@@ -286,48 +421,52 @@ impl SluiceEngine {
             .pool
             .get_or_insert_with(shard_key, |k| WreqShardHandle::build(k, &self.config))?;
 
-        // 4. Execute over BoringSSL/H2 with 3-Stopwatch measurement + caller AbortSignal.
+        // 4. Execute over BoringSSL/H2, applying header-based AIMD/soft-block feedback as soon
+        //    as response headers arrive so body stalls/resets never drop challenge signals.
         let exec_res = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 self.telemetry.record_aborted();
                 return Err(SluiceError::Aborted);
             }
-            res = lease.handle.execute(&req) => res,
+            res = lease.handle.execute_with_head_hook(&req, |status, resp_headers, head_timings| {
+                self.record_response_feedback(
+                    &origin,
+                    &lane_key,
+                    &identity,
+                    status,
+                    resp_headers,
+                    head_timings,
+                )
+            }) => res,
         };
 
-        let (status, resp_headers, body, final_url, timings) = match exec_res {
-            Ok(ok) => ok,
-            Err(SluiceError::ProxyError { proxy, message }) => {
-                if let Some(raw_proxy) = effective_proxy.as_deref() {
-                    self.proxy_health.record_fault(raw_proxy, Instant::now());
+        let (status, resp_headers, body, final_url, timings, (soft_block_rule, session_retired)) =
+            match exec_res {
+                Ok(ok) => ok,
+                Err(SluiceError::ProxyError { proxy, message }) => {
+                    if let Some(raw_proxy) = identity.effective_proxy.as_deref() {
+                        self.proxy_health.record_fault(raw_proxy, Instant::now());
+                    }
+                    self.telemetry.record_proxy_error();
+                    self.telemetry
+                        .emit_event("proxy_error", &origin, &proxy, message.clone());
+                    return Err(SluiceError::ProxyError { proxy, message });
                 }
-                self.telemetry.record_proxy_error();
-                self.telemetry
-                    .emit_event("proxy_error", &origin, &proxy, message.clone());
-                return Err(SluiceError::ProxyError { proxy, message });
-            }
-            Err(e) => return Err(e),
-        };
-
-        self.record_response_feedback(
-            &origin,
-            &lane_key,
-            effective_proxy.as_deref(),
-            status,
-            &resp_headers,
-            &timings,
-        );
+                Err(e) => return Err(e),
+            };
 
         Ok(TransportResponse {
             status,
             headers: resp_headers,
             body,
             final_url,
-            session_id: session_scope,
-            tls_profile: tls_profile.as_str().to_string(),
-            proxy_url: effective_proxy.as_deref().map(redact_proxy_url),
+            session_id: identity.session_scope,
+            tls_profile: identity.tls_profile.as_str().to_string(),
+            proxy_url: identity.effective_proxy.as_deref().map(redact_proxy_url),
             timings,
+            soft_block_rule,
+            session_retired,
         })
     }
 
@@ -348,6 +487,34 @@ impl SluiceEngine {
                 "*",
                 &redacted_proxy,
                 format!("session_id={session_id} shards_evicted={removed_shards}"),
+            );
+        }
+        did_retire
+    }
+
+    /// Generation-guarded session retirement used by automatic soft-block retirement so a late
+    /// response from generation `N` can never retire a freshly rebound generation `N+1`.
+    fn retire_session_generation(&self, session_id: &str, expected_generation: u64) -> bool {
+        let removed_binding = self
+            .sessions
+            .retire_if_generation(session_id, expected_generation);
+        let removed_shards = self
+            .pool
+            .evict_session_generation(session_id, expected_generation);
+        let did_retire = removed_binding.is_some() || removed_shards > 0;
+        if did_retire {
+            let redacted_proxy = removed_binding
+                .as_ref()
+                .and_then(|b| b.proxy_url.as_deref())
+                .map(redact_proxy_url)
+                .unwrap_or_else(|| "direct".to_string());
+            self.telemetry.emit_event(
+                "session_retired",
+                "*",
+                &redacted_proxy,
+                format!(
+                    "session_id={session_id} generation={expected_generation} shards_evicted={removed_shards}"
+                ),
             );
         }
         did_retire
@@ -379,43 +546,17 @@ impl SluiceEngine {
 
     async fn send_stream_inner(
         self: &Arc<Self>,
-        req: TransportRequest,
+        mut req: TransportRequest,
         cancel: CancellationToken,
     ) -> Result<StreamingTransportResponse, SluiceError> {
         let origin = extract_origin(&req.url)?;
 
-        let (session_scope, session_generation, explicit_session, effective_proxy, tls_profile) =
-            if let Some(explicit_sid) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
-                let binding = self.sessions.resolve_or_bind(
-                    explicit_sid,
-                    req.proxy_url.as_deref(),
-                    req.tls_profile_hint.as_deref(),
-                    self.config.default_tls_profile,
-                );
-                (
-                    explicit_sid.to_string(),
-                    binding.generation,
-                    true,
-                    binding.proxy_url,
-                    binding.tls_profile,
-                )
-            } else {
-                let proxy = req
-                    .proxy_url
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let profile = TlsProfile::resolve_deterministic(
-                    req.tls_profile_hint.as_deref(),
-                    "__sessionless__",
-                    self.config.default_tls_profile,
-                );
-                ("__sessionless__".to_string(), 0, false, proxy, profile)
-            };
+        let identity = self.resolve_session_identity(&req);
 
-        let lane_key = LaneKey::new(origin.clone(), effective_proxy.as_deref());
+        let lane_key = LaneKey::new(origin.clone(), identity.effective_proxy.as_deref());
+        self.enforce_header_coherence(&origin, &lane_key, identity.tls_profile, &mut req);
 
-        self.wait_proxy_circuit(effective_proxy.as_deref(), &cancel)
+        self.wait_proxy_circuit(identity.effective_proxy.as_deref(), &cancel)
             .await?;
 
         let permit = match self.aimd.acquire(lane_key.clone(), &cancel).await {
@@ -427,10 +568,10 @@ impl SluiceEngine {
             Err(e) => return Err(e),
         };
 
-        if explicit_session
+        if identity.explicit_session
             && !self
                 .sessions
-                .is_generation_active(&session_scope, session_generation)
+                .is_generation_active(&identity.session_scope, identity.session_generation)
         {
             return Err(SluiceError::Aborted);
         }
@@ -439,10 +580,10 @@ impl SluiceEngine {
             .ignore_tls_errors
             .unwrap_or(self.config.ignore_tls_errors);
         let shard_key = ShardKey {
-            proxy_url: effective_proxy.clone(),
-            tls_profile,
-            session_scope: session_scope.clone(),
-            session_generation,
+            proxy_url: identity.effective_proxy.clone(),
+            tls_profile: identity.tls_profile,
+            session_scope: identity.session_scope.clone(),
+            session_generation: identity.session_generation,
             ignore_tls_errors: ignore_tls,
             use_http2: self.config.use_http2,
         };
@@ -463,7 +604,7 @@ impl SluiceEngine {
         let (status, resp_headers, final_url, timings, chunks) = match exec_res {
             Ok(ok) => ok,
             Err(SluiceError::ProxyError { proxy, message }) => {
-                if let Some(raw_proxy) = effective_proxy.as_deref() {
+                if let Some(raw_proxy) = identity.effective_proxy.as_deref() {
                     self.proxy_health.record_fault(raw_proxy, Instant::now());
                 }
                 self.telemetry.record_proxy_error();
@@ -474,10 +615,10 @@ impl SluiceEngine {
             Err(e) => return Err(e),
         };
 
-        self.record_response_feedback(
+        let (soft_block_rule, session_retired) = self.record_response_feedback(
             &origin,
             &lane_key,
-            effective_proxy.as_deref(),
+            &identity,
             status,
             &resp_headers,
             &timings,
@@ -487,10 +628,12 @@ impl SluiceEngine {
             status,
             headers: resp_headers,
             final_url,
-            session_id: session_scope,
-            tls_profile: tls_profile.as_str().to_string(),
-            proxy_url: effective_proxy.as_deref().map(redact_proxy_url),
+            session_id: identity.session_scope,
+            tls_profile: identity.tls_profile.as_str().to_string(),
+            proxy_url: identity.effective_proxy.as_deref().map(redact_proxy_url),
             timings,
+            soft_block_rule,
+            session_retired,
             chunks,
             cancel,
         })
@@ -514,6 +657,15 @@ impl SluiceEngine {
         }
         self.telemetry.flush_and_close().await;
     }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn extract_origin(raw_url: &str) -> Result<String, SluiceError> {
@@ -1225,5 +1377,535 @@ mod integration_tests {
             errs_before,
             "simulator must receive zero new connection attempts during open proxy circuit"
         );
+    }
+
+    #[tokio::test]
+    async fn v11_header_coherence_guard_and_wire_h2_akamai_fingerprint_audit() {
+        use crate::coherence::CoherenceMode;
+
+        let sim = Simulator::start(SimConfig {
+            proxy_count: 1,
+            origin_count: 1,
+            hot_origin_count: 0,
+            min_connect_ms: 2,
+            max_connect_ms: 2,
+            seed: 91,
+            origin_config: OriginScenarioConfig {
+                scenario: FaultScenario::Clean,
+                base_ttfb_ms: 1,
+                ..OriginScenarioConfig::default()
+            },
+        })
+        .await
+        .expect("sim start");
+        let manifest = sim.manifest();
+        let url = format!("{}/echo", manifest.origins[0].base_url);
+        let proxy = manifest.proxies[0].url.clone();
+
+        // Warn mode: flags mismatch in telemetry without mutating caller headers.
+        let warn_engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            header_coherence: CoherenceMode::Warn,
+            ..EngineConfig::default()
+        })
+        .expect("warn engine");
+
+        let resp_warn = warn_engine
+            .send(
+                TransportRequest {
+                    url: url.clone(),
+                    method: "GET".into(),
+                    headers: vec![
+                        ("x-sluice-session-id".into(), "s-warn".into()),
+                        ("user-agent".into(), "curl/8.7.1".into()),
+                    ],
+                    body: None,
+                    session_id: Some("s-warn".into()),
+                    proxy_url: Some(proxy.clone()),
+                    tls_profile_hint: Some("chrome_136".into()),
+                    ignore_tls_errors: None,
+                    timeout_ms: Some(10_000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("warn send");
+        assert_eq!(resp_warn.status, 200);
+        let warn_json: serde_json::Value = serde_json::from_slice(&resp_warn.body).unwrap();
+        assert_eq!(warn_json["user_agent"].as_str().unwrap(), "curl/8.7.1");
+        assert_eq!(warn_engine.metrics_snapshot().coherence_warnings, 1);
+        assert!(
+            warn_json["h2_fingerprint"].as_str().is_some(),
+            "simulator must parse wire H2 Akamai SETTINGS|WINDOW_UPDATE fingerprint"
+        );
+
+        // Enforce mode: strips mismatched Firefox UA & stale Sec-CH-UA on Chrome136,
+        // and strips leaked Sec-CH-UA on Firefox136 so wreq-util emits profile-exact defaults.
+        let enforce_engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            header_coherence: CoherenceMode::Enforce,
+            ..EngineConfig::default()
+        })
+        .expect("enforce engine");
+
+        let resp_chrome = enforce_engine
+            .send(
+                TransportRequest {
+                    url: url.clone(),
+                    method: "GET".into(),
+                    headers: vec![
+                        ("x-sluice-session-id".into(), "s-chrome-heal".into()),
+                        (
+                            "user-agent".into(),
+                            "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0"
+                                .into(),
+                        ),
+                        ("sec-ch-ua".into(), r#""Chromium";v="120""#.into()),
+                    ],
+                    body: None,
+                    session_id: Some("s-chrome-heal".into()),
+                    proxy_url: Some(proxy.clone()),
+                    tls_profile_hint: Some("chrome_136".into()),
+                    ignore_tls_errors: None,
+                    timeout_ms: Some(10_000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("chrome enforce send");
+        let chrome_json: serde_json::Value = serde_json::from_slice(&resp_chrome.body).unwrap();
+        assert!(
+            chrome_json["user_agent"]
+                .as_str()
+                .unwrap()
+                .contains("Chrome/136"),
+            "healed Chrome136 request must carry Chrome/136 UA, got: {}",
+            chrome_json["user_agent"]
+        );
+        assert!(
+            chrome_json["sec_ch_ua"].as_str().unwrap().contains("136"),
+            "healed Chrome136 request must carry v=136 Sec-CH-UA, got: {}",
+            chrome_json["sec_ch_ua"]
+        );
+
+        let resp_ff = enforce_engine
+            .send(
+                TransportRequest {
+                    url,
+                    method: "GET".into(),
+                    headers: vec![
+                        ("x-sluice-session-id".into(), "s-ff-heal".into()),
+                        ("sec-ch-ua".into(), r#""Chromium";v="136""#.into()),
+                        ("sec-ch-ua-platform".into(), r#""macOS""#.into()),
+                    ],
+                    body: None,
+                    session_id: Some("s-ff-heal".into()),
+                    proxy_url: Some(proxy),
+                    tls_profile_hint: Some("firefox_136".into()),
+                    ignore_tls_errors: None,
+                    timeout_ms: Some(10_000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("firefox enforce send");
+        let ff_json: serde_json::Value = serde_json::from_slice(&resp_ff.body).unwrap();
+        assert_eq!(
+            ff_json["sec_ch_ua"].as_str().unwrap(),
+            "",
+            "Firefox136 must not leak Sec-CH-UA client hints on the wire"
+        );
+        assert_eq!(ff_json["sec_ch_ua_platform"].as_str().unwrap(), "");
+        assert_eq!(enforce_engine.metrics_snapshot().coherence_warnings, 2);
+
+        let sim_stats = sim.stats();
+        assert_eq!(sim_stats.ja4_drift_violations, 0);
+        assert_eq!(sim_stats.h2_drift_violations, 0);
+        assert!(
+            sim_stats.distinct_h2_fingerprints.len() >= 2,
+            "Chrome136 and Firefox136 must produce distinct wire H2 Akamai fingerprints: {:?}",
+            sim_stats.distinct_h2_fingerprints
+        );
+    }
+
+    #[tokio::test]
+    async fn v11_soft_block_feeds_isolated_aimd_and_optional_session_retirement() {
+        use crate::soft_block::{SoftBlockConfig, SoftBlockRule};
+
+        let sim = Simulator::start(SimConfig {
+            proxy_count: 1,
+            origin_count: 2,
+            hot_origin_count: 0,
+            min_connect_ms: 2,
+            max_connect_ms: 2,
+            seed: 92,
+            origin_config: OriginScenarioConfig {
+                scenario: FaultScenario::Clean,
+                base_ttfb_ms: 1,
+                ..OriginScenarioConfig::default()
+            },
+        })
+        .await
+        .expect("sim start");
+        let manifest = sim.manifest();
+        let proxy = manifest.proxies[0].url.clone();
+
+        let engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            soft_block: SoftBlockConfig {
+                enabled: true,
+                use_default_rules: true,
+                custom_rules: vec![SoftBlockRule {
+                    name: "custom_waf_header".into(),
+                    status: Some(403),
+                    header_name: "x-custom-waf".into(),
+                    header_value_contains: Some("blocked".into()),
+                }],
+                retire_session_on_match: true,
+                cooldown_ms: Some(300),
+            },
+            ..EngineConfig::default()
+        })
+        .expect("engine init");
+
+        // Warm sibling origin 1 on the same proxy first.
+        let ok_o1 = engine
+            .send(
+                test_req(
+                    format!("{}/echo", manifest.origins[1].base_url),
+                    proxy.clone(),
+                    "s-keep",
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("origin 1 ok");
+        assert_eq!(ok_o1.status, 200);
+        assert!(ok_o1.soft_block_rule.is_none());
+
+        // Hit origin 0 with a stealth 200 OK Cloudflare challenge on session `s-burn`.
+        let sb_resp = engine
+            .send(
+                test_req(
+                    format!(
+                        "{}/soft-block?provider=cloudflare&status=200",
+                        manifest.origins[0].base_url
+                    ),
+                    proxy.clone(),
+                    "s-burn",
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("soft-block response");
+        assert_eq!(sb_resp.status, 200);
+        assert_eq!(
+            sb_resp.soft_block_rule.as_deref(),
+            Some("cloudflare_challenge")
+        );
+
+        let snap = engine.metrics_snapshot();
+        assert_eq!(snap.soft_blocks, 1);
+        // Only `s-burn` was retired; `s-keep` stays active!
+        assert_eq!(snap.active_sessions, 1);
+
+        let lane0 = snap
+            .lanes
+            .iter()
+            .find(|l| l.origin == manifest.origins[0].base_url)
+            .expect("lane0");
+        let lane1 = snap
+            .lanes
+            .iter()
+            .find(|l| l.origin == manifest.origins[1].base_url)
+            .expect("lane1");
+        assert_eq!(
+            lane0.cwnd, 2,
+            "soft-block must halve cwnd (4 -> 2) on origin 0"
+        );
+        assert_eq!(lane0.soft_blocks, 1);
+        assert_eq!(
+            lane0.count_2xx, 1,
+            "observed HTTP 200 status counter stays in algebraic parity with global status_2xx"
+        );
+        assert_eq!(snap.status_2xx, lane0.count_2xx + lane1.count_2xx);
+        assert!(sb_resp.session_retired);
+        assert!(lane0.cooldown_remaining_ms > 0);
+        assert!(
+            lane1.cwnd >= 4,
+            "sibling origin on same proxy must remain untouched"
+        );
+        assert_eq!(lane1.cooldown_remaining_ms, 0);
+
+        // Also prove custom soft-block rule matches on origin 1.
+        let custom_resp = engine
+            .send(
+                test_req(
+                    format!(
+                        "{}/soft-block?provider=custom&status=403",
+                        manifest.origins[1].base_url
+                    ),
+                    proxy,
+                    "s-keep",
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("custom soft-block");
+        assert_eq!(custom_resp.status, 403);
+        assert_eq!(
+            custom_resp.soft_block_rule.as_deref(),
+            Some("custom_waf_header")
+        );
+        assert_eq!(engine.metrics_snapshot().soft_blocks, 2);
+    }
+
+    #[tokio::test]
+    async fn v11_p2c_proxy_router_picks_healthy_proxy_on_birth_and_pins_session() {
+        let sim = Simulator::start(SimConfig {
+            proxy_count: 3,
+            origin_count: 1,
+            hot_origin_count: 0,
+            min_connect_ms: 2,
+            max_connect_ms: 40,
+            seed: 93,
+            origin_config: OriginScenarioConfig {
+                scenario: FaultScenario::Clean,
+                base_ttfb_ms: 1,
+                ..OriginScenarioConfig::default()
+            },
+        })
+        .await
+        .expect("sim start");
+        let manifest = sim.manifest();
+        let url = format!("{}/echo", manifest.origins[0].base_url);
+        let pool: Vec<String> = manifest.proxies.iter().map(|p| p.url.clone()).collect();
+
+        let engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            proxy_pool: pool.clone(),
+            ..EngineConfig::default()
+        })
+        .expect("engine init");
+
+        // Trip proxy 0 into OpenCircuit via explicit 502 faults.
+        sim.proxy_farm.set_inject_502(0, true);
+        for _ in 0..2 {
+            let _ = engine
+                .send(
+                    test_req(url.clone(), pool[0].clone(), "s-probe-dead", None),
+                    CancellationToken::new(),
+                )
+                .await;
+        }
+        // Record healthy RTT baselines on proxies 1 and 2.
+        for (idx, sid) in [(1, "s-warm-1"), (2, "s-warm-2")] {
+            let r = engine
+                .send(
+                    test_req(url.clone(), pool[idx].clone(), sid, None),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("warm proxy ok");
+            assert_eq!(r.status, 200);
+        }
+
+        // Now spawn 8 new sessions WITHOUT passing proxy_url -> P2C must avoid open-circuit
+        // proxy 0 and pin each session's chosen proxy immutably across subsequent requests.
+        for i in 0..8 {
+            let sid = format!("s-p2c-{i}");
+            let r1 = engine
+                .send(
+                    TransportRequest {
+                        url: url.clone(),
+                        method: "GET".into(),
+                        headers: vec![("x-sluice-session-id".into(), sid.clone())],
+                        body: None,
+                        session_id: Some(sid.clone()),
+                        proxy_url: None,
+                        tls_profile_hint: None,
+                        ignore_tls_errors: None,
+                        timeout_ms: Some(10_000),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("p2c req 1 ok");
+            assert_eq!(r1.status, 200);
+            let chosen = r1.proxy_url.clone().expect("p2c selected proxy");
+            assert_ne!(chosen, pool[0], "P2C must exclude open-circuit proxy 0");
+
+            // Second request on the same session must stay pinned to the exact same proxy (Law #1).
+            let r2 = engine
+                .send(
+                    TransportRequest {
+                        url: url.clone(),
+                        method: "GET".into(),
+                        headers: vec![("x-sluice-session-id".into(), sid.clone())],
+                        body: None,
+                        session_id: Some(sid),
+                        proxy_url: None,
+                        tls_profile_hint: None,
+                        ignore_tls_errors: None,
+                        timeout_ms: Some(10_000),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("p2c req 2 ok");
+            assert_eq!(r2.proxy_url.as_deref(), Some(chosen.as_str()));
+            assert!(
+                r2.timings.reused,
+                "2nd request on pinned P2C session must reuse warm H2 pipe"
+            );
+        }
+
+        let snap = engine.metrics_snapshot();
+        assert!(
+            snap.proxies.iter().any(|p| p.ewma_connect_ms > 0.0),
+            "healthy proxies must record non-zero cold connect EWMA"
+        );
+    }
+
+    #[tokio::test]
+    async fn v11_forced_h2_goaway_rolls_over_transparently_for_idempotent_get() {
+        let sim = Simulator::start(SimConfig {
+            proxy_count: 1,
+            origin_count: 1,
+            hot_origin_count: 0,
+            min_connect_ms: 2,
+            max_connect_ms: 2,
+            seed: 94,
+            origin_config: OriginScenarioConfig {
+                scenario: FaultScenario::Clean,
+                base_ttfb_ms: 1,
+                ..OriginScenarioConfig::default()
+            },
+        })
+        .await
+        .expect("sim start");
+        let manifest = sim.manifest();
+
+        let engine = SluiceEngine::new(EngineConfig {
+            extra_ca_pem: Some(manifest.ca_cert_pem.clone()),
+            ..EngineConfig::default()
+        })
+        .expect("engine init");
+
+        // Request 1 warms HTTP/2 Connection #1 on the dedicated GOAWAY fixture.
+        let r1 = engine
+            .send(
+                TransportRequest {
+                    url: format!("{}/warm", manifest.goaway_url),
+                    method: "GET".into(),
+                    headers: vec![],
+                    body: None,
+                    session_id: Some("s-goaway".into()),
+                    proxy_url: None,
+                    tls_profile_hint: Some("chrome_136".into()),
+                    ignore_tls_errors: None,
+                    timeout_ms: Some(10_000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("warm req ok");
+        assert_eq!(r1.status, 200);
+        let j1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(j1["conn_id"], 1);
+        assert_eq!(r1.timings.http_version, "h2");
+
+        // Request 2 hits `/trigger-goaway` on warm Connection #1 -> server sends real HTTP/2 GOAWAY
+        // before headers -> Sluice transparently rolls over onto Connection #2 and returns 200 OK.
+        let r2 = engine
+            .send(
+                TransportRequest {
+                    url: format!("{}/trigger-goaway", manifest.goaway_url),
+                    method: "GET".into(),
+                    headers: vec![],
+                    body: None,
+                    session_id: Some("s-goaway".into()),
+                    proxy_url: None,
+                    tls_profile_hint: Some("chrome_136".into()),
+                    ignore_tls_errors: None,
+                    timeout_ms: Some(10_000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("idempotent GET must survive forced H2 GOAWAY via single rollover");
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.timings.http_version, "h2");
+        let j2: serde_json::Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(j2["conn_id"], 2);
+        assert_eq!(j2["rolled_over"], true);
+        assert_eq!(sim.stats().goaway_drops_injected, 1);
+    }
+
+    #[test]
+    fn v11_config_validation_rejects_bad_proxy_pool_and_preserves_serde_compat() {
+        // Legacy serialized EngineConfig without v1.1 fields must deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "max_pool_memory_mb": 128,
+            "estimated_shard_memory_kb": 512,
+            "pool_idle_timeout_secs": 90,
+            "default_tls_profile": "chrome_136",
+            "use_http2": true,
+            "ignore_tls_errors": false,
+            "extra_ca_pem": null,
+            "aimd": AimdConfig::default(),
+            "trace_file": null,
+            "trace_interval_ms": 250
+        });
+        let parsed: EngineConfig =
+            serde_json::from_value(legacy_json).expect("legacy EngineConfig serde compat");
+        assert!(parsed.validate().is_ok());
+
+        // Whitespace or malformed proxy_pool entries fail fast on validation.
+        let blank_cfg = EngineConfig {
+            proxy_pool: vec!["   ".into()],
+            ..EngineConfig::default()
+        };
+        assert!(matches!(
+            SluiceEngine::new(blank_cfg),
+            Err(SluiceError::InvalidConfig(_))
+        ));
+
+        let malformed_cfg = EngineConfig {
+            proxy_pool: vec!["://not-a-proxy".into()],
+            ..EngineConfig::default()
+        };
+        assert!(matches!(
+            SluiceEngine::new(malformed_cfg),
+            Err(SluiceError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn v11_generation_guarded_retire_never_evicts_replacement_generation() {
+        let reg = SessionRegistry::new();
+        let b1 = reg.resolve_or_bind(
+            "s-race",
+            Some("http://127.0.0.1:9001"),
+            None,
+            TlsProfile::Chrome136,
+        );
+        assert!(reg.retire_if_generation("s-race", b1.generation).is_some());
+
+        // Replacement session rebinds under the same ID with generation 2.
+        let b2 = reg.resolve_or_bind(
+            "s-race",
+            Some("http://127.0.0.1:9002"),
+            None,
+            TlsProfile::Chrome136,
+        );
+        assert!(b2.generation > b1.generation);
+
+        // Late soft-block from generation 1 must NOT retire generation 2.
+        assert!(reg.retire_if_generation("s-race", b1.generation).is_none());
+        assert!(reg.is_generation_active("s-race", b2.generation));
     }
 }

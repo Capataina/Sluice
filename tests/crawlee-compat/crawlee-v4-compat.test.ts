@@ -269,4 +269,79 @@ describe('Upstream Crawlee v4 Compliance Gate & v0.5 / Extension Verification (#
 
         await sluiceFetch.close();
     }, 20_000);
+
+    it('exposes v1.1 header coherence enforce, soft-block AIMD feedback, and P2C proxy routing over N-API', async () => {
+        const o0 = manifest.origins[0]!.base_url;
+        const o1 = manifest.origins[1]!.base_url;
+        const sluiceFetch = createSluiceFetch({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies: manifest.proxies.map((p) => p.url),
+            headerCoherence: 'enforce',
+            softBlock: {
+                enabled: true,
+                useDefaultRules: true,
+                cooldownMs: 250,
+            },
+        });
+
+        // 1. P2C proxy routing on session birth (no proxyUrl passed) + header coherence enforce.
+        const r1 = await sluiceFetch(`${o0}/echo`, {
+            sessionId: 'v11-ts-s1',
+            tlsProfile: 'chrome_136',
+            headers: {
+                'user-agent': 'curl/8.7.1',
+                'sec-ch-ua': '"Chromium";v="120"',
+            },
+        });
+        expect(r1.status).toBe(200);
+        const j1 = (await r1.json()) as {
+            user_agent: string;
+            sec_ch_ua: string;
+            h2_fingerprint: string | null;
+        };
+        expect(j1.user_agent).toContain('Chrome/136');
+        expect(j1.sec_ch_ua).toContain('136');
+        expect(j1.h2_fingerprint).toBeTruthy();
+
+        // 2. Soft-block on origin 0 triggers isolated AIMD cooldown while sibling origin 1 stays healthy.
+        const sb = await sluiceFetch(`${o0}/soft-block?provider=cloudflare&status=200`, {
+            sessionId: 'v11-ts-s1',
+        });
+        expect(sb.status).toBe(200);
+
+        const okSibling = await sluiceFetch(`${o1}/echo`, {
+            sessionId: 'v11-ts-s1',
+        });
+        expect(okSibling.status).toBe(200);
+
+        const m = sluiceFetch.getMetrics();
+        expect(m.coherenceWarnings).toBeGreaterThanOrEqual(1);
+        expect(m.softBlocks).toBe(1);
+        expect(m.proxies.some((p) => p.ewmaConnectMs > 0)).toBe(true);
+
+        const lane0 = m.lanes.find((l) => l.origin === o0);
+        const lane1 = m.lanes.find((l) => l.origin === o1);
+        expect(lane0?.softBlocks).toBe(1);
+        expect(lane0?.cwnd).toBeLessThan(4);
+        expect(lane1?.cwnd).toBeGreaterThanOrEqual(4);
+
+        await sluiceFetch.close();
+
+        // 3. Verify Crawlee Session retires in lockstep with native soft-block auto-retirement.
+        const retiringClient = new SluiceHttpClient({
+            extraCaPem: manifest.ca_cert_pem,
+            proxies: manifest.proxies.map((p) => p.url),
+            softBlock: { enabled: true, retireSessionOnMatch: true, cooldownMs: 100 },
+        });
+        const sessionPool = new SessionPool({ maxPoolSize: 2, persistenceOptions: { enable: false } });
+        const session = await sessionPool.getSession();
+        expect(session.isBlocked()).toBe(false);
+        const sbCrawlee = await retiringClient.sendRequest(
+            new Request(`${o0}/soft-block?provider=cloudflare&status=200`),
+            { session },
+        );
+        expect(sbCrawlee.status).toBe(200);
+        expect(session.isBlocked()).toBe(true);
+        await retiringClient.close();
+    }, 20_000);
 });

@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
+use crate::h2_fingerprint::{H2ParseStatus, parse_h2_client_fingerprint_incremental};
 use crate::ja4::parse_client_hello_ja4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +62,14 @@ pub struct Ja4DriftViolation {
     pub session_id: String,
     pub first_ja4: String,
     pub observed_ja4: String,
+    pub origin_id: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct H2DriftViolation {
+    pub session_id: String,
+    pub first_h2: String,
+    pub observed_h2: String,
     pub origin_id: usize,
 }
 
@@ -140,14 +149,26 @@ pub struct SessionIdentityAuditor {
     seen_session_ja4: Mutex<HashMap<String, String>>,
     distinct_ja4: Mutex<HashSet<String>>,
     violations: Mutex<Vec<Ja4DriftViolation>>,
+    seen_session_h2: Mutex<HashMap<String, String>>,
+    distinct_h2: Mutex<HashSet<String>>,
+    h2_violations: Mutex<Vec<H2DriftViolation>>,
 }
 
 impl SessionIdentityAuditor {
-    pub fn record_handshake(&self, ja4: &str) {
+    pub fn record_handshake(&self, ja4: &str, h2_fp: Option<&str>) {
         self.distinct_ja4.lock().insert(ja4.to_string());
+        if let Some(h2) = h2_fp {
+            self.distinct_h2.lock().insert(h2.to_string());
+        }
     }
 
-    pub fn audit_request(&self, session_id: &str, ja4: &str, origin_id: usize) {
+    pub fn audit_request(
+        &self,
+        session_id: &str,
+        ja4: &str,
+        h2_fp: Option<&str>,
+        origin_id: usize,
+    ) {
         let mut map = self.seen_session_ja4.lock();
         if let Some(first) = map.get(session_id) {
             if first != ja4 {
@@ -164,10 +185,34 @@ impl SessionIdentityAuditor {
         } else {
             map.insert(session_id.to_string(), ja4.to_string());
         }
+        drop(map);
+
+        if let Some(h2) = h2_fp {
+            let mut h2_map = self.seen_session_h2.lock();
+            if let Some(first_h2) = h2_map.get(session_id) {
+                if first_h2 != h2 {
+                    let mut v = self.h2_violations.lock();
+                    if v.len() < 100 {
+                        v.push(H2DriftViolation {
+                            session_id: session_id.to_string(),
+                            first_h2: first_h2.clone(),
+                            observed_h2: h2.to_string(),
+                            origin_id,
+                        });
+                    }
+                }
+            } else {
+                h2_map.insert(session_id.to_string(), h2.to_string());
+            }
+        }
     }
 
     pub fn violations(&self) -> Vec<Ja4DriftViolation> {
         self.violations.lock().clone()
+    }
+
+    pub fn h2_violations(&self) -> Vec<H2DriftViolation> {
+        self.h2_violations.lock().clone()
     }
 
     pub fn distinct_ja4_hashes(&self) -> Vec<String> {
@@ -176,16 +221,28 @@ impl SessionIdentityAuditor {
         list
     }
 
+    pub fn distinct_h2_fingerprints(&self) -> Vec<String> {
+        let mut list: Vec<String> = self.distinct_h2.lock().iter().cloned().collect();
+        list.sort();
+        list
+    }
+
     pub fn reset(&self) {
         self.seen_session_ja4.lock().clear();
         self.distinct_ja4.lock().clear();
         self.violations.lock().clear();
+        self.seen_session_h2.lock().clear();
+        self.distinct_h2.lock().clear();
+        self.h2_violations.lock().clear();
     }
 }
 
 pub struct OriginFarm {
     pub origins: Vec<OriginInfo>,
     pub ca_cert_pem: String,
+    pub goaway_url: String,
+    goaway_drops: Arc<AtomicU64>,
+    goaway_conn_seq: Arc<AtomicU64>,
     states: Vec<Arc<OriginState>>,
     config: Arc<RwLock<OriginScenarioConfig>>,
     auditor: Arc<SessionIdentityAuditor>,
@@ -264,14 +321,47 @@ impl OriginFarm {
             tasks.push(handle);
         }
 
+        // Dedicated forced-GOAWAY/rollover fixture on the same local CA so tests prove
+        // `send_head_with_goaway_rollover()` recovers transparently on warm H2 disconnects.
+        let goaway_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let goaway_port = goaway_listener.local_addr()?.port();
+        let goaway_url = format!("https://localhost:{goaway_port}");
+        let goaway_drops = Arc::new(AtomicU64::new(0));
+        let goaway_conn_seq = Arc::new(AtomicU64::new(0));
+        let goaway_drops_c = Arc::clone(&goaway_drops);
+        let goaway_conn_seq_c = Arc::clone(&goaway_conn_seq);
+        let goaway_acc = tls_acceptor.clone();
+        let goaway_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = goaway_listener.accept().await else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                let acc = goaway_acc.clone();
+                let conn_id = goaway_conn_seq_c.fetch_add(1, Ordering::Relaxed) + 1;
+                let drops = Arc::clone(&goaway_drops_c);
+                tokio::spawn(async move {
+                    let _ = serve_goaway_connection(stream, acc, conn_id, drops).await;
+                });
+            }
+        });
+        tasks.push(goaway_task);
+
         Ok(Self {
             origins,
             ca_cert_pem,
+            goaway_url,
+            goaway_drops,
+            goaway_conn_seq,
             states,
             config: shared_config,
             auditor,
             tasks,
         })
+    }
+
+    pub fn goaway_drops(&self) -> u64 {
+        self.goaway_drops.load(Ordering::Relaxed)
     }
 
     pub fn set_config(&self, config: OriginScenarioConfig) {
@@ -287,6 +377,8 @@ impl OriginFarm {
         for st in &self.states {
             st.reset(burst);
         }
+        self.goaway_drops.store(0, Ordering::Relaxed);
+        self.goaway_conn_seq.store(0, Ordering::Relaxed);
         self.auditor.reset();
     }
 
@@ -343,14 +435,45 @@ async fn serve_tls_connection(
         .map(|s| s.ja4)
         .unwrap_or_else(|| "unknown".to_string());
 
-    let prefixed = PrefixedStream::new(prefix, tcp);
-    let tls_stream = acceptor.accept(prefixed).await?;
+    let prefixed = PrefixedIo::new(prefix, tcp);
+    let mut tls_stream = acceptor.accept(prefixed).await?;
+
+    // Accumulate decrypted HTTP/2 client preface + SETTINGS + WINDOW_UPDATE across
+    // arbitrary TLS record boundaries so split reads never emit synthetic `|00` drift.
+    let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let mut h2_prefix = Vec::new();
+    let mut h2_fp = None;
+    if is_h2 {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let mut chunk = [0u8; 512];
+        while h2_prefix.len() < 4096 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, tls_stream.read(&mut chunk)).await {
+                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                Ok(Ok(m)) => {
+                    h2_prefix.extend_from_slice(&chunk[..m]);
+                    match parse_h2_client_fingerprint_incremental(&h2_prefix) {
+                        H2ParseStatus::Complete(parsed) => {
+                            h2_fp = Some(parsed.fingerprint);
+                            break;
+                        }
+                        H2ParseStatus::NotH2 => break,
+                        H2ParseStatus::Incomplete => continue,
+                    }
+                }
+            }
+        }
+    }
 
     state.tls_handshakes.fetch_add(1, Ordering::Relaxed);
-    auditor.record_handshake(&ja4);
+    auditor.record_handshake(&ja4, h2_fp.as_deref());
 
     let ja4_arc = Arc::new(ja4);
-    let io = TokioIo::new(tls_stream);
+    let h2_arc = Arc::new(h2_fp);
+    let io = TokioIo::new(PrefixedIo::new(h2_prefix, tls_stream));
     let builder = auto::Builder::new(TokioExecutor::new());
 
     let svc = service_fn(move |req: Request<Incoming>| {
@@ -358,10 +481,69 @@ async fn serve_tls_connection(
         let cfg = Arc::clone(&config);
         let aud = Arc::clone(&auditor);
         let ja4_str = Arc::clone(&ja4_arc);
-        async move { handle_http_request(req, st, cfg, aud, ja4_str, handshake_id).await }
+        let h2_opt = Arc::clone(&h2_arc);
+        async move { handle_http_request(req, st, cfg, aud, ja4_str, h2_opt, handshake_id).await }
     });
 
     let _ = builder.serve_connection(io, svc).await;
+    Ok(())
+}
+
+/// Deterministic HTTP/2-only forced-GOAWAY rollover server:
+/// Strictly requires negotiated ALPN `h2` (`hyper::server::conn::http2`).
+/// Connection #1 serves `/warm` normally, then on `/trigger-goaway` initiates an actual
+/// HTTP/2 `GOAWAY` (`graceful_shutdown()`) and aborts before headers; Connection #2+ serves 200 OK.
+async fn serve_goaway_connection(
+    tcp: TcpStream,
+    acceptor: TlsAcceptor,
+    conn_id: u64,
+    drops: Arc<AtomicU64>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let tls_stream = acceptor.accept(tcp).await?;
+    if tls_stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+        return Ok(());
+    }
+    let io = TokioIo::new(tls_stream);
+    let trigger_goaway = Arc::new(tokio::sync::Notify::new());
+    let trigger_srv = Arc::clone(&trigger_goaway);
+
+    let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let trigger_req = Arc::clone(&trigger_goaway);
+        let drops_req = Arc::clone(&drops);
+        async move {
+            let path = req.uri().path();
+            if path == "/trigger-goaway" && conn_id == 1 {
+                drops_req.fetch_add(1, Ordering::Relaxed);
+                trigger_req.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let body = serde_json::json!({
+                "conn_id": conn_id,
+                "path": path,
+                "http_version": format!("{:?}", req.version()),
+                "rolled_over": conn_id > 1,
+            });
+            Ok::<_, hyper::Error>(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(full_body(body.to_string()))
+                    .unwrap(),
+            )
+        }
+    });
+
+    let mut conn = Box::pin(builder.serve_connection(io, svc));
+    tokio::select! {
+        biased;
+        _ = trigger_srv.notified() => {
+            // Emit a real RFC 9113 HTTP/2 GOAWAY frame and flush briefly before closing.
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(Duration::from_millis(10), conn).await;
+        }
+        _ = &mut conn => {}
+    }
     Ok(())
 }
 
@@ -379,13 +561,14 @@ async fn handle_http_request(
     config: Arc<RwLock<OriginScenarioConfig>>,
     auditor: Arc<SessionIdentityAuditor>,
     ja4: Arc<String>,
+    h2_fp: Arc<Option<String>>,
     handshake_id: u64,
 ) -> Result<Response<SimBody>, hyper::Error> {
     state.requests.fetch_add(1, Ordering::Relaxed);
 
     // Audit session coherence from Cookie `sluice_sid=<id>` or header `x-sluice-session-id`.
     if let Some(sid) = extract_session_id(&req) {
-        auditor.audit_request(&sid, &ja4, state.id);
+        auditor.audit_request(&sid, &ja4, h2_fp.as_deref(), state.id);
     }
 
     let path = req.uri().path().to_string();
@@ -489,6 +672,36 @@ async fn handle_http_request(
         return Ok(resp);
     }
 
+    if path == "/soft-block" {
+        let query = req.uri().query().unwrap_or("");
+        let params: HashMap<&str, &str> =
+            query.split('&').filter_map(|p| p.split_once('=')).collect();
+        let status_code = params
+            .get("status")
+            .and_then(|s| s.parse::<u16>().ok())
+            .and_then(|c| StatusCode::from_u16(c).ok())
+            .unwrap_or(StatusCode::OK);
+        if status_code == StatusCode::OK {
+            state.responses_200.fetch_add(1, Ordering::Relaxed);
+        } else if status_code == StatusCode::TOO_MANY_REQUESTS {
+            state.responses_429.fetch_add(1, Ordering::Relaxed);
+        }
+        let provider = params.get("provider").copied().unwrap_or("cloudflare");
+        let mut builder = Response::builder()
+            .status(status_code)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header("x-sim-ja4", ja4.as_str());
+        builder = match provider {
+            "datadome" => builder.header("x-datadome", "protected"),
+            "aws" => builder.header("x-amzn-waf-action", "captcha"),
+            "custom" => builder.header("x-custom-waf", "blocked"),
+            _ => builder.header("cf-mitigated", "challenge"),
+        };
+        return Ok(builder
+            .body(full_body("<html><body>challenge</body></html>"))
+            .unwrap());
+    }
+
     if path == "/echo" {
         let cookie = req
             .headers()
@@ -500,13 +713,32 @@ async fn handle_http_request(
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
+        let ua = req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let sec_ch_ua = req
+            .headers()
+            .get("sec-ch-ua")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let sec_ch_ua_platform = req
+            .headers()
+            .get("sec-ch-ua-platform")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
         let payload = serde_json::json!({
             "origin_id": state.id,
             "hostname": state.hostname,
             "ja4": ja4.as_str(),
+            "h2_fingerprint": h2_fp.as_deref(),
             "handshake_id": handshake_id,
             "cookie": cookie,
             "authorization": auth,
+            "user_agent": ua,
+            "sec_ch_ua": sec_ch_ua,
+            "sec_ch_ua_platform": sec_ch_ua_platform,
             "http_version": format!("{:?}", req.version()),
         });
         state.responses_200.fetch_add(1, Ordering::Relaxed);
@@ -636,15 +868,15 @@ fn generate_local_tls_acceptor(
     Ok((ca_pem, TlsAcceptor::from(Arc::new(server_config))))
 }
 
-/// Replays peeked ClientHello bytes before forwarding reads directly to the underlying TcpStream.
-struct PrefixedStream {
+/// Replays peeked prefix bytes before forwarding reads directly to the underlying async stream.
+struct PrefixedIo<T> {
     prefix: Vec<u8>,
     offset: usize,
-    inner: TcpStream,
+    inner: T,
 }
 
-impl PrefixedStream {
-    fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
+impl<T> PrefixedIo<T> {
+    fn new(prefix: Vec<u8>, inner: T) -> Self {
         Self {
             prefix,
             offset: 0,
@@ -653,7 +885,7 @@ impl PrefixedStream {
     }
 }
 
-impl AsyncRead for PrefixedStream {
+impl<T: AsyncRead + Unpin> AsyncRead for PrefixedIo<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -670,7 +902,7 @@ impl AsyncRead for PrefixedStream {
     }
 }
 
-impl AsyncWrite for PrefixedStream {
+impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

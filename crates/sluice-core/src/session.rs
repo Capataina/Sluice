@@ -82,6 +82,18 @@ impl SessionRegistry {
         self.bindings.remove(session_id).map(|(_, b)| b)
     }
 
+    /// Atomically retires `session_id` ONLY if its current generation equals `expected_generation`,
+    /// preventing a late response from generation 1 from accidentally retiring a fresh generation 2.
+    pub fn retire_if_generation(
+        &self,
+        session_id: &str,
+        expected_generation: u64,
+    ) -> Option<SessionBinding> {
+        self.bindings
+            .remove_if(session_id, |_, b| b.generation == expected_generation)
+            .map(|(_, b)| b)
+    }
+
     pub fn active_count(&self) -> usize {
         self.bindings.len()
     }

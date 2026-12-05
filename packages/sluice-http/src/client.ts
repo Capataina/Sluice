@@ -6,6 +6,7 @@ import { BaseHttpClient, ResponseWithUrl } from '@crawlee/http-client';
 import type { SendRequestOptions } from '@crawlee/types';
 
 import { SessionLifecycleWatcher } from './lifecycle.js';
+import { buildNativeEngineConfig } from './native-config.js';
 import { SluiceTerminalBoard } from './terminal.js';
 import type {
     MetricsSnapshot,
@@ -25,6 +26,8 @@ interface NativeStreamResponseHandle {
     sessionId: string;
     tlsProfile: string;
     proxyUrl?: string | null;
+    softBlockRule?: string | null;
+    sessionRetired: boolean;
     timings: RequestTimings;
     takeStream(): NativeStreamHandle | null;
 }
@@ -56,6 +59,8 @@ interface NativeClientHandle {
         sessionId: string;
         tlsProfile: string;
         proxyUrl?: string | null;
+        softBlockRule?: string | null;
+        sessionRetired: boolean;
         timings: RequestTimings;
     }>;
     sendStream(req: NativeRequestPayload): Promise<NativeStreamResponseHandle>;
@@ -70,6 +75,7 @@ const nativeModule = require('../native/index.cjs') as NativeBindingModule;
 
 interface RequestContextScope {
     sessionId?: string;
+    session?: SendRequestOptions['session'];
     timeoutMillis?: number;
 }
 
@@ -96,37 +102,7 @@ export class SluiceHttpClient extends BaseHttpClient {
     constructor(options?: SluiceHttpClientOptions) {
         super({ logger: options?.logger });
 
-        const nativeConfig: Record<string, unknown> = {};
-        if (options?.maxPoolMemoryMb !== undefined) {
-            nativeConfig.maxPoolMemoryMb = options.maxPoolMemoryMb;
-        }
-        if (options?.estimatedShardMemoryKb !== undefined) {
-            nativeConfig.estimatedShardMemoryKb = options.estimatedShardMemoryKb;
-        }
-        if (options?.poolIdleTimeoutSecs !== undefined) {
-            nativeConfig.poolIdleTimeoutSecs = options.poolIdleTimeoutSecs;
-        }
-        if (options?.defaultTlsProfile !== undefined) {
-            nativeConfig.defaultTlsProfile = options.defaultTlsProfile;
-        }
-        if (options?.useHttp2 !== undefined) {
-            nativeConfig.useHttp2 = options.useHttp2;
-        }
-        if (options?.ignoreTlsErrors !== undefined) {
-            nativeConfig.ignoreTlsErrors = options.ignoreTlsErrors;
-        }
-        if (options?.extraCaPem !== undefined) {
-            nativeConfig.extraCaPem = options.extraCaPem;
-        }
-        if (options?.traceFile !== undefined) {
-            nativeConfig.traceFile = options.traceFile;
-        }
-        if (options?.traceIntervalMs !== undefined) {
-            nativeConfig.traceIntervalMs = options.traceIntervalMs;
-        }
-        if (options?.aimd !== undefined) {
-            nativeConfig.aimd = { ...options.aimd };
-        }
+        const nativeConfig = buildNativeEngineConfig(options);
 
         this.#streaming = options?.streaming ?? true;
         this.#native = new nativeModule.SluiceNativeClient(nativeConfig);
@@ -160,6 +136,7 @@ export class SluiceHttpClient extends BaseHttpClient {
         return this.#contextStore.run(
             {
                 sessionId: session?.id,
+                session,
                 timeoutMillis: options?.timeoutMillis,
             },
             () => super.sendRequest(initialRequest, options),
@@ -233,6 +210,9 @@ export class SluiceHttpClient extends BaseHttpClient {
             if (this.#streaming) {
                 const streamResp = await this.#native.sendStream(payload);
                 this.#lastTimings = streamResp.timings;
+                if (streamResp.sessionRetired) {
+                    scope?.session?.retire();
+                }
 
                 const respHeaders = new Headers();
                 for (const { name, value } of streamResp.headers) {
@@ -292,6 +272,9 @@ export class SluiceHttpClient extends BaseHttpClient {
 
             const nativeResp = await this.#native.send(payload);
             this.#lastTimings = nativeResp.timings;
+            if (nativeResp.sessionRetired) {
+                scope?.session?.retire();
+            }
 
             const respHeaders = new Headers();
             for (const { name, value } of nativeResp.headers) {

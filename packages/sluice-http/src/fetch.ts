@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 
+import { buildNativeEngineConfig } from './native-config.js';
 import { SluiceTerminalBoard } from './terminal.js';
 import type {
     MetricsSnapshot,
@@ -88,17 +89,7 @@ export interface SluiceFetch {
  * pacer — zero `@crawlee/*` runtime dependency.
  */
 export function createSluiceFetch(options?: Omit<SluiceHttpClientOptions, 'logger'>): SluiceFetch {
-    const nativeConfig: Record<string, unknown> = {};
-    if (options?.maxPoolMemoryMb !== undefined) nativeConfig.maxPoolMemoryMb = options.maxPoolMemoryMb;
-    if (options?.estimatedShardMemoryKb !== undefined) nativeConfig.estimatedShardMemoryKb = options.estimatedShardMemoryKb;
-    if (options?.poolIdleTimeoutSecs !== undefined) nativeConfig.poolIdleTimeoutSecs = options.poolIdleTimeoutSecs;
-    if (options?.defaultTlsProfile !== undefined) nativeConfig.defaultTlsProfile = options.defaultTlsProfile;
-    if (options?.useHttp2 !== undefined) nativeConfig.useHttp2 = options.useHttp2;
-    if (options?.ignoreTlsErrors !== undefined) nativeConfig.ignoreTlsErrors = options.ignoreTlsErrors;
-    if (options?.extraCaPem !== undefined) nativeConfig.extraCaPem = options.extraCaPem;
-    if (options?.traceFile !== undefined) nativeConfig.traceFile = options.traceFile;
-    if (options?.traceIntervalMs !== undefined) nativeConfig.traceIntervalMs = options.traceIntervalMs;
-    if (options?.aimd !== undefined) nativeConfig.aimd = { ...options.aimd };
+    const nativeConfig = buildNativeEngineConfig(options);
 
     const streaming = options?.streaming ?? true;
     const native = new nativeModule.SluiceNativeClient(nativeConfig);

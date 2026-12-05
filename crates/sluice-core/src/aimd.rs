@@ -65,6 +65,7 @@ pub struct AimdLaneState {
     pub count_429: u64,
     pub count_503: u64,
     pub tarpit_backoffs: u64,
+    pub soft_blocks: u64,
 }
 
 impl AimdLaneState {
@@ -80,6 +81,7 @@ impl AimdLaneState {
             count_429: 0,
             count_503: 0,
             tarpit_backoffs: 0,
+            soft_blocks: 0,
         }
     }
 
@@ -128,11 +130,25 @@ impl AimdLaneState {
         now: Instant,
         cfg: &AimdConfig,
     ) -> Duration {
+        self.on_rate_limit_with_soft_block(status, retry_after, false, now, cfg)
+    }
+
+    pub fn on_rate_limit_with_soft_block(
+        &mut self,
+        status: u16,
+        retry_after: Option<Duration>,
+        also_soft_block: bool,
+        now: Instant,
+        cfg: &AimdConfig,
+    ) -> Duration {
         if status == 429 {
             self.count_429 += 1;
             self.consecutive_429_streak = self.consecutive_429_streak.saturating_add(1);
         } else if status == 503 {
             self.count_503 += 1;
+        }
+        if also_soft_block {
+            self.soft_blocks += 1;
         }
         self.multiplicative_decrease(cfg);
 
@@ -145,6 +161,38 @@ impl AimdLaneState {
         let shift = self.consecutive_429_streak.saturating_sub(1).min(3);
         let mult = 1u32 << shift;
         let cd = base_cd.saturating_mul(mult).min(max_cd);
+
+        let until = now + cd;
+        self.cooldown_until = Some(match self.cooldown_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+        cd
+    }
+
+    /// Records a transport-level WAF soft-block (e.g. `cf-mitigated: challenge` on `200`/`403`),
+    /// applying multiplicative decrease + bounded cooldown strictly to this `(origin, proxy)` lane
+    /// while keeping observed HTTP status counters in algebraic parity with global metrics.
+    pub fn on_soft_block(
+        &mut self,
+        status: u16,
+        cooldown_override: Option<Duration>,
+        now: Instant,
+        cfg: &AimdConfig,
+    ) -> Duration {
+        if (200..300).contains(&status) {
+            self.count_2xx += 1;
+        }
+        self.soft_blocks += 1;
+        self.consecutive_429_streak = self.consecutive_429_streak.saturating_add(1);
+        self.multiplicative_decrease(cfg);
+
+        let max_cd = Duration::from_secs(cfg.max_retry_after_secs);
+        let base_cd = cooldown_override
+            .unwrap_or_else(|| Duration::from_millis(cfg.default_retry_after_ms))
+            .min(max_cd);
+        let shift = self.consecutive_429_streak.saturating_sub(1).min(3);
+        let cd = base_cd.saturating_mul(1u32 << shift).min(max_cd);
 
         let until = now + cd;
         self.cooldown_until = Some(match self.cooldown_until {
@@ -203,6 +251,7 @@ pub struct LaneSnapshot {
     pub count_429: u64,
     pub count_503: u64,
     pub tarpit_backoffs: u64,
+    pub soft_blocks: u64,
 }
 
 struct LaneInner {
@@ -387,6 +436,7 @@ impl AimdController {
         key: &LaneKey,
         status: u16,
         retry_after_header: Option<&str>,
+        also_soft_block: bool,
     ) -> (Duration, usize) {
         let lane = self.get_or_create_lane(key);
         let retry_after = retry_after_header.and_then(|h| {
@@ -395,9 +445,32 @@ impl AimdController {
         let (cd, new_cwnd) = {
             let mut inner = lane.inner.lock();
             inner.last_touched = Instant::now();
-            let cd = inner
-                .state
-                .on_rate_limit(status, retry_after, Instant::now(), &self.config);
+            let cd = inner.state.on_rate_limit_with_soft_block(
+                status,
+                retry_after,
+                also_soft_block,
+                Instant::now(),
+                &self.config,
+            );
+            (cd, inner.state.cwnd)
+        };
+        (cd, new_cwnd)
+    }
+
+    pub fn record_soft_block(
+        &self,
+        key: &LaneKey,
+        status: u16,
+        cooldown_override: Option<Duration>,
+    ) -> (Duration, usize) {
+        let lane = self.get_or_create_lane(key);
+        let (cd, new_cwnd) = {
+            let mut inner = lane.inner.lock();
+            inner.last_touched = Instant::now();
+            let cd =
+                inner
+                    .state
+                    .on_soft_block(status, cooldown_override, Instant::now(), &self.config);
             (cd, inner.state.cwnd)
         };
         (cd, new_cwnd)
@@ -422,6 +495,7 @@ impl AimdController {
                     count_429: inner.state.count_429,
                     count_503: inner.state.count_503,
                     tarpit_backoffs: inner.state.tarpit_backoffs,
+                    soft_blocks: inner.state.soft_blocks,
                 }
             })
             .collect();
@@ -559,7 +633,7 @@ mod tests {
     async fn abort_cancels_queued_cooldown_waiter_promptly() {
         let ctrl = AimdController::new(AimdConfig::default());
         let key = LaneKey::new("https://shop-a.test", Some("http://proxy-1"));
-        ctrl.record_rate_limit(&key, 429, Some("30"));
+        ctrl.record_rate_limit(&key, 429, Some("30"), false);
 
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
@@ -584,7 +658,7 @@ mod tests {
         let hot = LaneKey::new("https://shop-a.test", Some("http://proxy-1"));
         let healthy = LaneKey::new("https://shop-b.test", Some("http://proxy-1"));
 
-        ctrl.record_rate_limit(&hot, 429, Some("10"));
+        ctrl.record_rate_limit(&hot, 429, Some("10"), false);
 
         let cancel = CancellationToken::new();
         let t0 = Instant::now();

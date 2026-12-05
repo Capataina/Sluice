@@ -6,9 +6,11 @@ use dashmap::DashMap;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use sluice_core::SluiceEngine;
+use sluice_core::coherence::CoherenceMode;
 use sluice_core::config::{AimdConfig, EngineConfig, TlsProfile};
 use sluice_core::error::SluiceError;
 use sluice_core::proxy_health::ProxyHealthState;
+use sluice_core::soft_block::{SoftBlockConfig, SoftBlockRule};
 use sluice_core::substrate::TransportRequest;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -28,6 +30,23 @@ pub struct NativeAimdConfig {
 }
 
 #[napi(object)]
+pub struct NativeSoftBlockRule {
+    pub name: String,
+    pub status: Option<u16>,
+    pub header_name: String,
+    pub header_value_contains: Option<String>,
+}
+
+#[napi(object)]
+pub struct NativeSoftBlockConfig {
+    pub enabled: Option<bool>,
+    pub use_default_rules: Option<bool>,
+    pub custom_rules: Option<Vec<NativeSoftBlockRule>>,
+    pub retire_session_on_match: Option<bool>,
+    pub cooldown_ms: Option<u32>,
+}
+
+#[napi(object)]
 pub struct NativeEngineConfig {
     pub max_pool_memory_mb: Option<u32>,
     pub estimated_shard_memory_kb: Option<u32>,
@@ -36,6 +55,9 @@ pub struct NativeEngineConfig {
     pub use_http2: Option<bool>,
     pub ignore_tls_errors: Option<bool>,
     pub extra_ca_pem: Option<String>,
+    pub proxies: Option<Vec<String>>,
+    pub header_coherence: Option<String>,
+    pub soft_block: Option<NativeSoftBlockConfig>,
     pub aimd: Option<NativeAimdConfig>,
     pub trace_file: Option<String>,
     pub trace_interval_ms: Option<u32>,
@@ -81,6 +103,8 @@ pub struct NativeResponse {
     pub tls_profile: String,
     pub proxy_url: Option<String>,
     pub timings: NativeTimings,
+    pub soft_block_rule: Option<String>,
+    pub session_retired: bool,
 }
 
 #[napi(object)]
@@ -97,6 +121,7 @@ pub struct NativeLaneMetrics {
     pub count_429: f64,
     pub count_503: f64,
     pub tarpit_backoffs: f64,
+    pub soft_blocks: f64,
 }
 
 #[napi(object)]
@@ -106,6 +131,7 @@ pub struct NativeProxyHealth {
     pub consecutive_failures: u32,
     pub total_failures: f64,
     pub cooldown_remaining_ms: f64,
+    pub ewma_connect_ms: f64,
 }
 
 #[napi(object)]
@@ -121,6 +147,8 @@ pub struct NativeMetricsSnapshot {
     pub status_429: f64,
     pub status_503: f64,
     pub tarpit_backoffs: f64,
+    pub soft_blocks: f64,
+    pub coherence_warnings: f64,
     pub proxy_errors: f64,
     pub aborted_total: f64,
     pub active_sessions: u32,
@@ -181,6 +209,8 @@ pub struct NativeStreamResponse {
     pub session_id: String,
     pub tls_profile: String,
     pub proxy_url: Option<String>,
+    pub soft_block_rule: Option<String>,
+    pub session_retired: bool,
     timings: NativeTimings,
     stream: Option<SluiceNativeStream>,
 }
@@ -262,6 +292,44 @@ impl SluiceNativeClient {
             }
             if let Some(pem) = c.extra_ca_pem {
                 cfg.extra_ca_pem = Some(pem);
+            }
+            if let Some(proxies) = c.proxies {
+                cfg.proxy_pool = proxies;
+            }
+            if let Some(mode) = c.header_coherence {
+                cfg.header_coherence = CoherenceMode::parse(&mode).ok_or_else(|| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!("invalid headerCoherence '{mode}' (expected 'off', 'warn', or 'enforce')"),
+                    )
+                })?;
+            }
+            if let Some(sb) = c.soft_block {
+                let mut soft = SoftBlockConfig::default();
+                if let Some(v) = sb.enabled {
+                    soft.enabled = v;
+                }
+                if let Some(v) = sb.use_default_rules {
+                    soft.use_default_rules = v;
+                }
+                if let Some(v) = sb.retire_session_on_match {
+                    soft.retire_session_on_match = v;
+                }
+                if let Some(v) = sb.cooldown_ms {
+                    soft.cooldown_ms = Some(u64::from(v));
+                }
+                if let Some(rules) = sb.custom_rules {
+                    soft.custom_rules = rules
+                        .into_iter()
+                        .map(|r| SoftBlockRule {
+                            name: r.name,
+                            status: r.status,
+                            header_name: r.header_name,
+                            header_value_contains: r.header_value_contains,
+                        })
+                        .collect();
+                }
+                cfg.soft_block = soft;
             }
             if let Some(path) = c.trace_file {
                 cfg.trace_file = Some(PathBuf::from(path));
@@ -375,6 +443,8 @@ impl SluiceNativeClient {
             session_id: resp.session_id,
             tls_profile: resp.tls_profile,
             proxy_url: resp.proxy_url,
+            soft_block_rule: resp.soft_block_rule,
+            session_retired: resp.session_retired,
             timings: NativeTimings {
                 connect_ms: resp.timings.connect_ms,
                 tls_ms: resp.timings.tls_ms,
@@ -442,6 +512,8 @@ impl SluiceNativeClient {
             session_id: resp.session_id,
             tls_profile: resp.tls_profile,
             proxy_url: resp.proxy_url,
+            soft_block_rule: resp.soft_block_rule,
+            session_retired: resp.session_retired,
             timings: NativeTimings {
                 connect_ms: resp.timings.connect_ms,
                 tls_ms: resp.timings.tls_ms,
@@ -485,6 +557,8 @@ impl SluiceNativeClient {
             status_429: s.status_429 as f64,
             status_503: s.status_503 as f64,
             tarpit_backoffs: s.tarpit_backoffs as f64,
+            soft_blocks: s.soft_blocks as f64,
+            coherence_warnings: s.coherence_warnings as f64,
             proxy_errors: s.proxy_errors as f64,
             aborted_total: s.aborted_total as f64,
             active_sessions: s.active_sessions as u32,
@@ -514,6 +588,7 @@ impl SluiceNativeClient {
                     count_429: l.count_429 as f64,
                     count_503: l.count_503 as f64,
                     tarpit_backoffs: l.tarpit_backoffs as f64,
+                    soft_blocks: l.soft_blocks as f64,
                 })
                 .collect(),
             proxies: s
@@ -529,6 +604,7 @@ impl SluiceNativeClient {
                     consecutive_failures: p.consecutive_failures,
                     total_failures: p.total_failures as f64,
                     cooldown_remaining_ms: p.cooldown_remaining_ms as f64,
+                    ewma_connect_ms: p.ewma_connect_ms,
                 })
                 .collect(),
         }

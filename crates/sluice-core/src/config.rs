@@ -3,19 +3,29 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use wreq_util::Profile;
 
+use crate::coherence::CoherenceMode;
 use crate::error::SluiceError;
+use crate::soft_block::SoftBlockConfig;
 
 /// Concrete browser TLS + HTTP/2 impersonation profiles supported by Sluice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsProfile {
+    #[serde(alias = "chrome_131")]
     Chrome131,
+    #[serde(alias = "chrome_136")]
     Chrome136,
+    #[serde(alias = "chrome_142")]
     Chrome142,
+    #[serde(alias = "firefox_133")]
     Firefox133,
+    #[serde(alias = "firefox_136")]
     Firefox136,
+    #[serde(alias = "firefox_144")]
     Firefox144,
+    #[serde(alias = "safari_18")]
     Safari18,
+    #[serde(alias = "edge_136")]
     Edge136,
 }
 
@@ -138,6 +148,16 @@ pub struct EngineConfig {
     pub use_http2: bool,
     pub ignore_tls_errors: bool,
     pub extra_ca_pem: Option<String>,
+    /// Optional proxy pool for health-weighted Power-of-Two-Choices (P2C) selection
+    /// at session birth (or for sessionless requests) when no explicit `proxy_url` is set.
+    #[serde(default)]
+    pub proxy_pool: Vec<String>,
+    /// L4–L7 `User-Agent` / `Sec-CH-UA*` coherence policy against the pinned `TlsProfile`.
+    #[serde(default)]
+    pub header_coherence: CoherenceMode,
+    /// Transport-layer WAF challenge header classifier feeding straight into `(origin, proxy)` AIMD.
+    #[serde(default)]
+    pub soft_block: SoftBlockConfig,
     pub aimd: AimdConfig,
     pub trace_file: Option<PathBuf>,
     pub trace_interval_ms: u64,
@@ -153,6 +173,9 @@ impl Default for EngineConfig {
             use_http2: true,
             ignore_tls_errors: false,
             extra_ca_pem: None,
+            proxy_pool: Vec::new(),
+            header_coherence: CoherenceMode::Warn,
+            soft_block: SoftBlockConfig::default(),
             aimd: AimdConfig::default(),
             trace_file: None,
             trace_interval_ms: 250,
@@ -207,6 +230,29 @@ impl EngineConfig {
             return Err(SluiceError::InvalidConfig(
                 "trace_interval_ms must be > 0".into(),
             ));
+        }
+        for (idx, raw_proxy) in self.proxy_pool.iter().enumerate() {
+            let trimmed = raw_proxy.trim();
+            if trimmed.is_empty() {
+                return Err(SluiceError::InvalidConfig(format!(
+                    "proxy_pool[{idx}] must not be empty or whitespace"
+                )));
+            }
+            let parsed = url::Url::parse(trimmed).map_err(|e| {
+                SluiceError::InvalidConfig(format!(
+                    "proxy_pool[{idx}] is not a valid proxy URL: {e}"
+                ))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+                || parsed.host_str().is_none()
+            {
+                return Err(SluiceError::InvalidConfig(format!(
+                    "proxy_pool[{idx}] must use http/https/socks5/socks5h with a host"
+                )));
+            }
+            wreq::Proxy::all(trimmed).map_err(|e| {
+                SluiceError::InvalidConfig(format!("proxy_pool[{idx}] rejected by transport: {e}"))
+            })?;
         }
         Ok(())
     }

@@ -9,6 +9,10 @@ use crate::aimd::redact_proxy_url;
 const BASE_PROXY_BACKOFF_MS: u64 = 250;
 const MAX_PROXY_BACKOFF_MS: u64 = 4_000;
 const CIRCUIT_OPEN_THRESHOLD: u32 = 2;
+const CONNECT_EWMA_ALPHA: f64 = 0.25;
+const UNMEASURED_PROXY_PRIOR_MS: f64 = 25.0;
+const MAX_TRACKED_PROXIES: usize = 2048;
+const IDLE_PROXY_EXPIRY: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,12 +29,15 @@ pub struct ProxyHealthSnapshot {
     pub consecutive_failures: u32,
     pub total_failures: u64,
     pub cooldown_remaining_ms: u64,
+    pub ewma_connect_ms: f64,
 }
 
 struct ProxyEntry {
     consecutive_failures: u32,
     total_failures: u64,
     cooldown_until: Option<Instant>,
+    ewma_connect_ms: Option<f64>,
+    last_touched: Instant,
 }
 
 /// Independent proxy-endpoint circuit-breaker registry.
@@ -63,17 +70,41 @@ impl ProxyHealthRegistry {
             .unwrap_or(Duration::ZERO)
     }
 
+    fn prune_idle_entries_if_needed(&self, now: Instant) {
+        if self.proxies.len() < MAX_TRACKED_PROXIES {
+            return;
+        }
+        let mut stale_keys: Vec<String> = Vec::new();
+        for entry in self.proxies.iter() {
+            let guard = entry.value().lock();
+            let active_cd = guard
+                .cooldown_until
+                .and_then(|u| u.checked_duration_since(now))
+                .is_some();
+            if !active_cd && now.duration_since(guard.last_touched) >= IDLE_PROXY_EXPIRY {
+                stale_keys.push(entry.key().clone());
+            }
+        }
+        for k in stale_keys {
+            self.proxies.remove(&k);
+        }
+    }
+
     /// Records a proxy-layer failure and computes exponential cooldown backoff.
     pub fn record_fault(&self, proxy_url: &str, now: Instant) -> (ProxyHealthState, Duration) {
+        self.prune_idle_entries_if_needed(now);
         let key = redact_proxy_url(proxy_url);
         let entry = self.proxies.entry(key).or_insert_with(|| {
             Mutex::new(ProxyEntry {
                 consecutive_failures: 0,
                 total_failures: 0,
                 cooldown_until: None,
+                ewma_connect_ms: None,
+                last_touched: now,
             })
         });
         let mut guard = entry.value().lock();
+        guard.last_touched = now;
         guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
         guard.total_failures = guard.total_failures.saturating_add(1);
 
@@ -92,13 +123,111 @@ impl ProxyHealthRegistry {
         (state, cd)
     }
 
-    /// Marks `proxy_url` healthy again after a clean proxy-tunneled response.
-    pub fn record_success(&self, proxy_url: &str) {
+    /// Marks `proxy_url` healthy again after a clean proxy-tunneled response and
+    /// optionally updates its cold-connect RTT EWMA (`Stopwatch A+B`).
+    pub fn record_success(&self, proxy_url: &str, cold_setup_ms: Option<f64>) {
+        let now = Instant::now();
         let key = redact_proxy_url(proxy_url);
-        if let Some(entry) = self.proxies.get(&key) {
+        if let Some(ms) = cold_setup_ms {
+            self.prune_idle_entries_if_needed(now);
+            let clamped = ms.max(0.1);
+            let entry = self.proxies.entry(key).or_insert_with(|| {
+                Mutex::new(ProxyEntry {
+                    consecutive_failures: 0,
+                    total_failures: 0,
+                    cooldown_until: None,
+                    ewma_connect_ms: None,
+                    last_touched: now,
+                })
+            });
             let mut guard = entry.value().lock();
+            guard.last_touched = now;
             guard.consecutive_failures = 0;
             guard.cooldown_until = None;
+            guard.ewma_connect_ms = Some(match guard.ewma_connect_ms {
+                Some(prev) => prev + (clamped - prev) * CONNECT_EWMA_ALPHA,
+                None => clamped,
+            });
+        } else if let Some(entry) = self.proxies.get(&key) {
+            let mut guard = entry.value().lock();
+            guard.last_touched = now;
+            guard.consecutive_failures = 0;
+            guard.cooldown_until = None;
+        }
+    }
+
+    fn candidate_score(&self, proxy_url: &str, now: Instant) -> (bool, f64) {
+        let key = redact_proxy_url(proxy_url);
+        let Some(entry) = self.proxies.get(&key) else {
+            return (true, UNMEASURED_PROXY_PRIOR_MS);
+        };
+        let guard = entry.value().lock();
+        let remaining = guard
+            .cooldown_until
+            .and_then(|u| u.checked_duration_since(now))
+            .unwrap_or(Duration::ZERO);
+        let base_rtt = guard.ewma_connect_ms.unwrap_or(UNMEASURED_PROXY_PRIOR_MS);
+
+        if guard.consecutive_failures >= CIRCUIT_OPEN_THRESHOLD && !remaining.is_zero() {
+            return (false, 1_000_000.0 + remaining.as_millis() as f64);
+        }
+        if guard.consecutive_failures > 0 {
+            let penalty = (base_rtt + 250.0) * (1.0 + guard.consecutive_failures as f64);
+            return (true, penalty);
+        }
+        (true, base_rtt)
+    }
+
+    /// Health-weighted Power-of-Two-Choices (P2C) proxy selector used at session birth
+    /// (or for sessionless requests) when `EngineConfig.proxy_pool` is configured.
+    ///
+    /// Prefers non-open-circuit candidates and selects the lower-latency/healthier of
+    /// two deterministic pseudo-random probes derived from `seed`.
+    pub fn select_proxy_p2c(&self, pool: &[String], seed: u64, now: Instant) -> Option<String> {
+        let non_empty: Vec<&String> = pool.iter().filter(|p| !p.trim().is_empty()).collect();
+        if non_empty.is_empty() {
+            return None;
+        }
+        if non_empty.len() == 1 {
+            return Some(non_empty[0].clone());
+        }
+
+        let scored: Vec<(&String, bool, f64)> = non_empty
+            .into_iter()
+            .map(|p| {
+                let (ready, score) = self.candidate_score(p, now);
+                (p, ready, score)
+            })
+            .collect();
+
+        let ready_candidates: Vec<(&String, f64)> = scored
+            .iter()
+            .filter(|(_, ready, _)| *ready)
+            .map(|(p, _, s)| (*p, *s))
+            .collect();
+
+        let active: Vec<(&String, f64)> = if !ready_candidates.is_empty() {
+            ready_candidates
+        } else {
+            scored.into_iter().map(|(p, _, s)| (p, s)).collect()
+        };
+
+        if active.len() == 1 {
+            return Some(active[0].0.clone());
+        }
+
+        let h1 = splitmix64(seed);
+        let h2 = splitmix64(h1);
+        let n = active.len();
+        let idx_a = (h1 as usize) % n;
+        let idx_b = (idx_a + 1 + ((h2 as usize) % (n - 1))) % n;
+
+        let (proxy_a, score_a) = active[idx_a];
+        let (proxy_b, score_b) = active[idx_b];
+        if score_b < score_a {
+            Some(proxy_b.clone())
+        } else {
+            Some(proxy_a.clone())
         }
     }
 
@@ -128,12 +257,20 @@ impl ProxyHealthRegistry {
                     consecutive_failures: guard.consecutive_failures,
                     total_failures: guard.total_failures,
                     cooldown_remaining_ms: remaining.as_millis() as u64,
+                    ewma_connect_ms: guard.ewma_connect_ms.unwrap_or(0.0),
                 }
             })
             .collect();
         out.sort_by(|a, b| a.proxy.cmp(&b.proxy));
         out
     }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 #[cfg(test)]
@@ -166,9 +303,40 @@ mod tests {
         assert_eq!(snaps.len(), 1);
         assert!(!snaps[0].proxy.contains(p));
 
-        // Clean response resets proxy back to Healthy.
-        reg.record_success(&auth_proxy);
+        // Clean response resets proxy back to Healthy and records connect EWMA.
+        reg.record_success(&auth_proxy, Some(18.5));
         assert_eq!(reg.cooldown_remaining(&auth_proxy, now), Duration::ZERO);
-        assert_eq!(reg.snapshots()[0].state, ProxyHealthState::Healthy);
+        let snap = &reg.snapshots()[0];
+        assert_eq!(snap.state, ProxyHealthState::Healthy);
+        assert!((snap.ewma_connect_ms - 18.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn p2c_avoids_open_circuit_and_prefers_faster_healthy_proxy() {
+        let reg = ProxyHealthRegistry::new();
+        let now = Instant::now();
+        let p_fast = "http://127.0.0.1:9101".to_string();
+        let p_slow = "http://127.0.0.1:9102".to_string();
+        let p_dead = "http://127.0.0.1:9103".to_string();
+        let pool = vec![p_fast.clone(), p_slow.clone(), p_dead.clone()];
+
+        reg.record_success(&p_fast, Some(12.0));
+        reg.record_success(&p_slow, Some(180.0));
+        reg.record_fault(&p_dead, now);
+        reg.record_fault(&p_dead, now); // OpenCircuit
+
+        // Across 100 seeds, dead open-circuit proxy is NEVER selected, and p_fast beats p_slow.
+        let mut fast_picks = 0;
+        for seed in 0..100u64 {
+            let chosen = reg.select_proxy_p2c(&pool, seed, now).unwrap();
+            assert_ne!(chosen, p_dead, "open-circuit proxy must be excluded by P2C");
+            if chosen == p_fast {
+                fast_picks += 1;
+            }
+        }
+        assert_eq!(
+            fast_picks, 100,
+            "with 2 healthy proxies left, P2C always compares both and picks the faster one"
+        );
     }
 }

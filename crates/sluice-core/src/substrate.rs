@@ -42,6 +42,8 @@ pub struct TransportResponse {
     pub tls_profile: String,
     pub proxy_url: Option<String>,
     pub timings: RequestTimings,
+    pub soft_block_rule: Option<String>,
+    pub session_retired: bool,
 }
 
 /// Response head + bounded backpressured body channel (`<=8` chunks in flight)
@@ -55,6 +57,8 @@ pub struct StreamingTransportResponse {
     pub tls_profile: String,
     pub proxy_url: Option<String>,
     pub timings: RequestTimings,
+    pub soft_block_rule: Option<String>,
+    pub session_retired: bool,
     pub chunks: mpsc::Receiver<Result<Bytes, SluiceError>>,
     pub cancel: CancellationToken,
 }
@@ -202,10 +206,17 @@ impl WreqShardHandle {
         unreachable!("loop returns on final attempt")
     }
 
-    pub async fn execute(
+    /// Executes a buffered request, invoking `on_head` as soon as response headers arrive
+    /// so AIMD backoff, soft-block classification, and optional session retirement apply
+    /// immediately even if the response body later stalls or resets.
+    pub async fn execute_with_head_hook<T, F>(
         &self,
         req: &TransportRequest,
-    ) -> Result<(u16, Vec<(String, String)>, Bytes, String, RequestTimings), SluiceError> {
+        on_head: F,
+    ) -> Result<(u16, Vec<(String, String)>, Bytes, String, RequestTimings, T), SluiceError>
+    where
+        F: FnOnce(u16, &[(String, String)], &RequestTimings) -> T,
+    {
         let (response, t_start, headers_us, cold_setup_us) =
             self.send_head_with_goaway_rollover(req).await?;
 
@@ -213,6 +224,13 @@ impl WreqShardHandle {
         let final_url = response.uri().to_string();
         let http_version = format_version(response.version());
         let resp_headers = extract_headers(response.headers());
+        let head_timings = RequestTimings::from_measurements(
+            headers_us,
+            headers_us,
+            cold_setup_us,
+            http_version.clone(),
+        );
+        let hook_out = on_head(status, &resp_headers, &head_timings);
 
         let body = response
             .bytes()
@@ -223,7 +241,7 @@ impl WreqShardHandle {
         let timings =
             RequestTimings::from_measurements(headers_us, total_us, cold_setup_us, http_version);
 
-        Ok((status, resp_headers, body, final_url, timings))
+        Ok((status, resp_headers, body, final_url, timings, hook_out))
     }
 
     /// Executes a request and pumps response body chunks over a bounded backpressured

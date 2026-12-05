@@ -23,6 +23,28 @@ export interface SluiceAimdOptions {
     maxRetryAfterSecs?: number;
 }
 
+export type HeaderCoherenceMode = 'off' | 'warn' | 'enforce';
+
+export interface SoftBlockRule {
+    name: string;
+    status?: number;
+    headerName: string;
+    headerValueContains?: string;
+}
+
+export interface SluiceSoftBlockOptions {
+    /** Enable header/status WAF soft-block detection into AIMD (default: true). */
+    enabled?: boolean;
+    /** Include built-in Cloudflare/DataDome/AWS-WAF/PerimeterX header rules (default: true). */
+    useDefaultRules?: boolean;
+    /** Additional user-defined header/status soft-block rules evaluated before built-ins. */
+    customRules?: SoftBlockRule[];
+    /** Surgically retire an explicit session when a soft-block triggers (default: false). */
+    retireSessionOnMatch?: boolean;
+    /** Explicit cooldown duration in ms on soft-block (default: aimd.defaultRetryAfterMs). */
+    cooldownMs?: number;
+}
+
 export interface SluiceHttpClientOptions {
     /** Maximum estimated RAM budget for warm BoringSSL/H2 shards (default: 256 MiB). */
     maxPoolMemoryMb?: number;
@@ -40,6 +62,15 @@ export interface SluiceHttpClientOptions {
     ignoreTlsErrors?: boolean;
     /** Optional extra PEM CA certificate bundle trusted by all shards (e.g. local simulators). */
     extraCaPem?: string;
+    /**
+     * Optional proxy pool used for health-weighted Power-of-Two-Choices (P2C) routing
+     * at session birth (or for sessionless requests) when no explicit `proxyUrl` is passed.
+     */
+    proxies?: string[];
+    /** L4–L7 User-Agent & Sec-CH-UA* coherence guard ('warn' default; 'enforce' heals mismatches). */
+    headerCoherence?: HeaderCoherenceMode;
+    /** Transport-layer header/status WAF soft-block classifier feeding into AIMD. */
+    softBlock?: SluiceSoftBlockOptions;
     /** Per-(origin, proxy) AIMD congestion control parameters. */
     aimd?: SluiceAimdOptions;
     /** Optional path for non-blocking JSONL time-series trace output. */
@@ -73,6 +104,7 @@ export interface LaneMetrics {
     count429: number;
     count503: number;
     tarpitBackoffs: number;
+    softBlocks: number;
 }
 
 export interface ProxyHealthMetrics {
@@ -81,6 +113,7 @@ export interface ProxyHealthMetrics {
     consecutiveFailures: number;
     totalFailures: number;
     cooldownRemainingMs: number;
+    ewmaConnectMs: number;
 }
 
 export interface MetricsSnapshot {
@@ -94,6 +127,8 @@ export interface MetricsSnapshot {
     status429: number;
     status503: number;
     tarpitBackoffs: number;
+    softBlocks: number;
+    coherenceWarnings: number;
     proxyErrors: number;
     abortedTotal: number;
     activeSessions: number;
