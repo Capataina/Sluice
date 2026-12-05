@@ -1,5 +1,8 @@
 # Sluice — Adaptive Session-Coherent TLS Pool & Congestion-Controlled Proxy Multiplexer
 
+[![CI (Linux x64)](https://github.com/Capataina/Sluice/actions/workflows/ci.yml/badge.svg)](https://github.com/Capataina/Sluice/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 > **Drop-in native Rust BoringSSL (`napi-rs` v3) `fetch()` and Crawlee v4 transport (`@capataina/sluice`) — zero TLS thrashing, Origin-Aware P2C proxy routing, L4–L7 browser coherence, and per-`(origin, proxy)` AIMD pacing.**
 
 Hand Sluice your URLs and proxy pool and it handles the transport physics automatically: warm HTTP/2 BoringSSL tunnels per session, realistic weighted Chrome/Safari/Firefox/Edge browser fingerprints with matching `User-Agent` and `Sec-CH-UA*` headers, Origin-Aware Power-of-Two-Choices (P2C) routing that steers around per-website blocks without burning healthy proxies, and surgical per-`(origin, proxy)` AIMD pacing on `429`, `503`, origin tarpits, and WAF soft-blocks.
@@ -11,11 +14,11 @@ Hand Sluice your URLs and proxy pool and it handles the transport physics automa
 ### 1. Standalone Browser-TLS `fetch()` (Zero Crawlee Dependency)
 
 ```ts
-import { createSluiceFetch } from '@capataina/sluice/fetch';
+import { createSluiceFetch, SluiceTransportError } from '@capataina/sluice/fetch';
 
 const sluice = createSluiceFetch({
     proxies: myProxyPool,          // Origin-Aware P2C routes around per-site blocks
-    tlsProfiles: 'auto',           // Realistic Chrome 136/142, Safari 18, Firefox 136/144, Edge 136 mix
+    tlsProfiles: 'auto',           // Weighted Chrome 136/142, Safari 18, Firefox 136/144, Edge 136 mix
     headerCoherence: 'enforce',    // Auto-heals mismatched User-Agent or leaked Sec-CH-UA*
     retries: 2,                    // Auto-failover idempotent GETs to a clean proxy on 502/429/soft-block
     cookieJar: true,               // RFC 6265 per-sessionId cookie jar (wiped on retireSession)
@@ -37,7 +40,7 @@ const httpClient = new SluiceHttpClient({
     proxies: myProxyPool,
     tlsProfiles: 'auto',
     headerCoherence: 'enforce',
-    aimd: { maxQueueWaitMs: 5_000 },         // Fail fast with LANE_COOLDOWN instead of blocking worker slots
+    aimd: { maxQueueWaitMs: 5_000 },           // Fail fast with LANE_COOLDOWN instead of blocking workers
     softBlock: { retireSessionOnMatch: true }, // Retires Crawlee ISession + native shard in lockstep
 });
 
@@ -54,8 +57,8 @@ Run `just example-rust` (`cargo run -p sluice-core --example multi_proxy_crawl`)
 
 | Workload | Recommended Tool | Why |
 | :--- | :--- | :--- |
-| **Multi-domain AI / RAG / web ingestion behind a proxy pool** | **Sluice** | Origin-Aware P2C + per-`(origin, proxy)` AIMD isolate `429` storms, tarpits, and WAF soft-blocks so 1 angry site never starves 499 healthy sites sharing your proxies. |
-| **High-volume e-commerce / pricing / catalogue scraping (`HttpCrawler` / `CheerioCrawler` / custom `fetch`)** | **Sluice** | Eliminates stock Crawlee's `cookieJar` client-cache thrashing (`19×–27×` fewer TLS handshakes), locks JA4 + HTTP/2 `SETTINGS` + `User-Agent`/`Sec-CH-UA*` per session, and brakes automatically on `cf-mitigated` / `x-datadome` soft-blocks. |
+| **Multi-domain AI / RAG / web ingestion behind a proxy pool** | **Sluice** | Origin-Aware P2C + per-`(origin, proxy)` AIMD isolate `429` storms, tarpits, and WAF soft-blocks so 1 rate-limiting site never starves 499 healthy sites sharing your proxies. |
+| **High-volume e-commerce / pricing / catalogue scraping (`HttpCrawler` / `CheerioCrawler` / custom `fetch`)** | **Sluice** | Eliminates stock Crawlee's `cookieJar` client-cache thrashing (`16×–27×` fewer TLS handshakes), locks JA4 + HTTP/2 `SETTINGS` + `User-Agent`/`Sec-CH-UA*` per session, and brakes automatically on `cf-mitigated` / `x-datadome` soft-blocks. |
 | **Simple 1-site, 1-proxy prototype** | **Impit / native `fetch`** | Zero extra state; stock clients only thrash once you add concurrent sessions or multiple proxies. |
 | **First-load JS challenges (Cloudflare Turnstile, DataDome JS, SPAs)** | **Playwright / Camoufox** | Sluice is pure HTTP/TLS transport — zero JS execution. Use Playwright to mint session cookies/tokens once, then hand them to Sluice for high-volume fetching. |
 
@@ -63,44 +66,73 @@ Run `just example-rust` (`cargo run -p sluice-core --example multi_proxy_crawl`)
 
 ## Production Recipes
 
-- **Rotating residential proxy gateways:** Pass `proxyMode: 'rotating'` so sessionless requests open a fresh TCP/TLS tunnel per call (triggering gateway IP rotation) while explicit `sessionId` sessions remain warm and sticky.
-- **Typed error handling:** Catch `SluiceTransportError` and branch cleanly on `err.code` (`LANE_COOLDOWN`, `PROXY_CIRCUIT_OPEN`, `PROXY_AUTH_FAILED`, `PROXY_ERROR`, `SOFT_BLOCKED`, `TIMEOUT`, `ABORTED`, `INVALID_CONFIG`, `INVALID_URL`) with structured `err.retryAfterMs`, `err.origin`, `err.proxy`, and `err.rule`.
+- **Rotating residential proxy gateways:** Pass `proxyMode: 'rotating'` so sessionless requests open a fresh TCP/TLS tunnel per call (triggering gateway IP rotation) while explicit `sessionId` sessions remain warm and sticky. Credential-distinguished gateway routes (`user-s1@gate` vs. `user-s2@gate`) automatically get independent AIMD lanes and proxy health entries while redacting credentials from telemetry.
+- **Typed error handling:** Catch `SluiceTransportError` (exported from both `@capataina/sluice` and `@capataina/sluice/fetch`) and branch cleanly on `err.code` (`LANE_COOLDOWN`, `PROXY_CIRCUIT_OPEN`, `PROXY_AUTH_FAILED`, `PROXY_ERROR`, `SOFT_BLOCKED`, `TIMEOUT`, `ABORTED`, `INVALID_CONFIG`, `INVALID_URL`) with structured `err.retryAfterMs`, `err.origin`, `err.proxy`, and `err.rule`.
+- **Cookie jars & Public Suffix List (PSL):** Built-in `cookieJar: true` provides a zero-dependency RFC 6265 per-session jar guarding single-label TLDs, IP literals, and ~60 common multi-label public suffixes (`co.uk`, `com.au`, `github.io`, etc.). For full Mozilla PSL compliance across arbitrary international TLDs, pass `cookieJar: () => new CookieJar()` from `tough-cookie`.
 - **Custom WAF soft-block rules:** Pass `softBlock: { customRules: [{ name: 'acme_gate', status: 200, headerName: 'x-acme-challenge' }], retireSessionOnMatch: true }` to feed site-specific challenge headers directly into `(origin, proxy)` AIMD without parsing HTML bodies.
 
 ---
 
-## Verified Benchmark Results (3-Repeat Medians · Apple M5 · `darwin-arm64` · Node `v26.14.0`)
+## Verified Benchmark Results (`v1.0.0` · 3-Repeat Medians & `[min–max]` Spreads)
 
-All figures below come directly from committed server-verified 3-repeat traces in [`results/v1.0-research-bundle.json`](results/v1.0-research-bundle.json) and [`results/latest.csv`](results/latest.csv) (`2,000` requests/scenario × `3` repeats · `10` local `HTTP CONNECT` proxies with `40–90 ms` cold connect latency · `20` local HTTPS/H2 origins with `12 ms` base origin TTFB · raw TCP `ClientHello` JA4 + decrypted HTTP/2 Akamai `SETTINGS|WINDOW_UPDATE` auditing). Reproduce with `just bench && just view`.
+![Sluice v1.0 4-Panel Trace & Benchmark Viewer (2-Domain 429 Storm)](results/viewer-preview.png)
 
-| Scenario (`2,000` reqs × `3` repeats) | Transport | Server TLS HS | Warm % | `429`s | Hot `200`s | Healthy `req/s` | `p95` ms | Peak RSS | JA4 / H2 Drift |
+All figures below come directly from committed server-verified 3-repeat traces in [`results/v1.0-research-bundle.json`](results/v1.0-research-bundle.json) (`v1.0-standard-2026-12-05T19-38-10`) and [`results/latest.csv`](results/latest.csv) on Apple M5 (`darwin-arm64`, Node `v26.14.0`). Reproduce locally with `just bench && just view`.
+
+| Scenario (`2,000` reqs × `3` repeats) | Transport | Server TLS HS (`[min–max]`) | Warm % | `429`s (`[min–max]`) | Hot `200`s | Healthy `req/s` (`[min–max]`) | Healthy `p95` | Peak RSS | JA4 / H2 Drift |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Clean 20-Domain Baseline** | Stock Crawlee v4 (`10`) | `1,992` | `0.4%` | `0` | `200/200` | `378.1` | `108.3` | `94.0 MiB` | `0` |
-| | Crawlee + PR `#4570` (`256`) | `391` | `80.5%` | `0` | `200/200` | `1,152.3` | `91.9` | `101.8 MiB` | `0` |
-| | **Sluice (`v1.1+`)** | **`73`** (`27.3×` ↓) | **`96.9%`** | **`0`** | **`200/200`** | **`1,845.9`** (`4.9×` ↑) | **`17.9`** (`6.1×` ↓) | **`87.9 MiB`** | **`0 / 0`** |
-| **Multi-Session Thrash** (`50` sessions × `10` proxies) | Stock Crawlee v4 (`10`) | `1,998` | `0.1%` | `0` | `200/200` | `378.5` | `108.1` | `94.6 MiB` | `0` |
-| | Crawlee + PR `#4570` (`256`) | `671` | `66.5%` | `0` | `200/200` | `858.9` | `99.3` | `94.3 MiB` | `0` |
-| | **Sluice (`v1.1+`)** | **`105`** (`19.0×` ↓) | **`95.0%`** | **`0`** | **`200/200`** | **`1,672.5`** (`4.4×` ↑) | **`48.4`** (`2.2×` ↓) | **`90.7 MiB`** | **`0 / 0`** |
-| **2-Domain `429` Storm** (`15 rps`, `Retry-After: 1s`) | Stock Crawlee v4 (`10`) | `2,277` | `16.7%` | `861` | `372/500` | `384.6` | `106.5` | `97.2 MiB` | `0` |
-| | Crawlee + PR `#4570` (`256`) | `446` | `85.0%` | `1,181` | `288/500` | `1,220.2` | `95.4` | `109.0 MiB` | `0` |
-| | **Sluice (`v1.1+`)** | **`121`** (`18.8×` ↓) | **`94.7%`** | **`269`** (`4.4×` ↓) | **`498/500`** (`99.6%`) | **`1,665.8`** (`4.3×` ↑) | `1,017.1`¹ | **`92.0 MiB`** | **`0 / 0`** |
-| **2-Domain Origin Tarpit** (`1.2 s` TTFB) | Stock Crawlee v4 (`10`) | `2,000` | `0.0%` | `0` | `500/500` | `384.1` | `1,285.5` | `89.2 MiB` | `0` |
-| | Crawlee + PR `#4570` (`256`) | `308` | `84.6%` | `0` | `500/500` | `1,207.6` | `1,203.8` | `101.8 MiB` | `0` |
-| | **Sluice (`v1.1+`)** | **`123`** (`16.3×` ↓) | **`94.0%`** | **`0`** | **`500/500`** | **`1,662.2`** (`4.3×` ↑) | `1,203.8` | **`90.2 MiB`** | **`0 / 0`** |
+| **Clean 20-Domain Baseline** | Stock Crawlee v4 (`10`) | `1,992` `[1,987–1,993]` | `0.4%` | `0` | `200/200` | `378.2` `[377.1–378.7]` | `109.0 ms` | `92.1 MiB` | `0 / 0` |
+| | Crawlee + PR `#4570` (`256`) | `201` `[138–326]` | `90.0%` | `0` | `200/200` | `1,364.4` `[1,131.9–1,535.2]` | `93.8 ms` | `102.1 MiB` | `0 / 0` |
+| | **Sluice `v1.0.0`** | **`75`** `[75–75]` (`26.6×` ↓) | **`96.9%`** | **`0`** | **`200/200`** | **`1,824.0`** `[1,787.7–1,860.7]` (`4.8×` ↑) | **`17.7 ms`** (`6.2×` ↓) | **`89.0 MiB`** | **`0 / 0`** |
+| **Multi-Session Thrash** (`50` sessions × `10` proxies) | Stock Crawlee v4 (`10`) | `2,000` `[1,995–2,000]` | `0.0%` | `0` | `200/200` | `378.4` `[377.7–379.2]` | `108.8 ms` | `94.2 MiB` | `0 / 0` |
+| | Crawlee + PR `#4570` (`256`) | `596` `[520–634]` | `70.2%` | `0` | `200/200` | `903.3` `[902.9–978.5]` | `99.3 ms` | `98.9 MiB` | `0 / 0` |
+| | **Sluice `v1.0.0`** | **`105`** `[104–105]` (`19.0×` ↓) | **`95.0%`** | **`0`** | **`200/200`** | **`1,673.6`** `[1,658.7–1,675.1]` (`4.4×` ↑) | **`21.3 ms`** (`5.1×` ↓) | **`91.2 MiB`** | **`0 / 0`** |
+| **2-Domain `429` Storm** (`15 rps`, `Retry-After: 1s`) | Stock Crawlee v4 (`10`) | `2,275` `[2,270–2,282]` | `17.1%` | `869` `[851–872]` | `376/500` | `383.9` `[383.4–385.3]` | `110.2 ms` | `98.2 MiB` | `0 / 0` |
+| | Crawlee + PR `#4570` (`256`) | `332` `[324–504]` | `89.0%` | `1,235` `[1,232–1,235]` | `283/500` | `1,271.2` `[1,150.7–1,280.7]` | `93.7 ms` | `111.9 MiB` | `0 / 0` |
+| | **Sluice `v1.0.0`** | **`122`** `[121–122]` (`18.6×` ↓) | **`94.8%`** | **`317`** `[284–404]` (`3.9×` ↓) | **`498/500`** (`99.6%`) | **`1,588.8`** `[1,580.0–1,592.5]` (`4.1×` ↑) | **`63.9 ms`** | **`92.7 MiB`** | **`0 / 0`** |
+| **2-Domain Origin Tarpit** (`1.2 s` TTFB) | Stock Crawlee v4 (`10`) | `2,000` `[1,877–2,000]` | `0.0%` | `0` | `500/500` | `385.0` `[383.2–385.5]` | `109.5 ms` | `88.6 MiB` | `0 / 0` |
+| | Crawlee + PR `#4570` (`256`) | `310` `[247–493]` | `84.5%` | `0` | `500/500` | `1,139.5` `[1,016.6–1,268.0]` | `102.4 ms` | `102.3 MiB` | `0 / 0` |
+| | **Sluice `v1.0.0`** | **`121`** `[121–122]` (`16.5×` ↓) | **`94.0%`** | **`0`** | **`500/500`** | **`1,656.5`** `[1,631.7–1,689.0]` (`4.3×` ↑) | **`67.0 ms`** | **`90.2 MiB`** | **`0 / 0`** |
 
-<sub>¹ In `storm429`, Sluice's overall `p95` includes deliberate `Retry-After: 1s` pauses on hot origins `1–2` that enabled `498/500` (`99.6%`) hot requests to succeed instead of dropping `42.4%` (`288/500`) under PR `#4570`; Sluice's healthy-origin `p95` remained `64.7 ms` with `1,665.8 req/s`.</sub>
+**Methodology & Physical-Floor Disclosure:**
+- **Apples-to-apples fairness:** Every repeat runs in a fresh isolated Node child process against the same Rust loopback rig (`10` `HTTP CONNECT` proxies with `40–90 ms` seeded cold setup, `20` `rustls` HTTPS/H2 origins with `12 ms` base TTFB), using identical domain-aware worker splits (`32` healthy / `8` hot workers) for all 3 candidates. TLS handshakes, `429` counts, JA4 hashes, and HTTP/2 Akamai fingerprints are measured **server-side**, never self-reported by clients.
+- **Why `storm429` total duration is longer for Sluice (`60.9 s` vs. `9.3 s` for PR `#4570`):** Two hot origins each enforce a strict `15 rps` token bucket with `Retry-After: 1s`. Delivering `500` hot requests through a `15 rps` bucket has a hard physical floor (`~33 s` minimum with zero wasted bursts). PR `#4570` only exits in `9.3 s` because it hammers `1,235` wasted `429`s and **abandons `43.4%` (`217/500`) of hot requests**, whereas Sluice obeys `Retry-After: 1s`, delivers **`498/500` (`99.6%`)** hot `200`s, and drains all `1,500` healthy requests at `1,588.8 req/s` (`63.9 ms` healthy `p95`).
 
 ```mermaid
 xychart-beta
     title "Healthy-Domain Goodput Across Scenarios — 3-Repeat Medians (req/s)"
     x-axis ["Clean", "50-Session Thrash", "429 Storm", "1.2s Tarpit"]
     y-axis "Healthy Goodput (req/s)" 0 --> 2000
-    bar [378, 379, 385, 384]
-    bar [1152, 859, 1220, 1208]
-    bar [1846, 1673, 1666, 1662]
+    bar [378, 378, 384, 385]
+    bar [1364, 903, 1271, 1140]
+    bar [1824, 1674, 1589, 1657]
 ```
 
-*(Bars left-to-right per scenario: Stock Crawlee v4, PR `#4570`, **Sluice**.)*
+*(Bars left-to-right per scenario: Stock Crawlee v4, PR `#4570`, **Sluice `v1.0.0`**.)*
+
+---
+
+## Real-Internet Verification (`just verify-live`)
+
+In addition to the offline loopback rig, `just verify-live` (`scripts/verify-live.mjs`) verifies Sluice against the public internet — real OS root CA stores, real DNS, real HTTP/2 warm reuse, and real Cloudflare / Fastly / GitHub / Wikimedia edge stacks:
+
+```text
+=== 1. Live Internet JA4 + HTTP/2 Akamai Parity (https://tls.peet.ws/api/all) ===
+  chrome_136   | ver=h2 | ja4=t13d1516h2_8daaf6152771_d8a2da3f94cd | h2=1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p
+  firefox_136  | ver=h2 | ja4=t13d1717h2_5b57614c22b0_3cbfd9057e0d | h2=1:65536;2:0;4:131072;5:16384|12517377|0|m,p,a,s
+✓ Live internet HTTP/2 + JA4 + Akamai H2 + UA/Sec-CH-UA parity verified.
+
+=== 2. Polite Multi-CDN Live Internet Smoke (8 origins + warm reuse) ===
+  ✓ Cloudflare (crawlee.dev)     | 200 | h2 |   53577 B | ttfb= 249 ms
+  ✓ Cloudflare (cloudflare.com)  | 200 | h2 | 1358753 B | ttfb=  61 ms
+  ✓ Fastly (docs.rs)             | 200 | h2 |   19599 B | ttfb= 164 ms
+  ✓ Fastly (nodejs.org)          | 200 | h2 |  512442 B | ttfb= 101 ms
+  ✓ GitHub (github.com)          | 200 | h2 |   30190 B | ttfb= 127 ms
+  ✓ Wikimedia (wikipedia.org)    | 200 | h2 |   28027 B | ttfb=  12 ms
+  ✓ IANA (example.com)           | 200 | h2 |     577 B | ttfb=  13 ms
+  ✓ HTTP edge (httpbin gzip)     | 200 | h2 |     814 B | ttfb=  80 ms
+  ✓ Warm H2/TLS reuse (example.com #2) | reused=true | cold_setup=0.0 ms | ttfb=14 ms
+```
 
 ---
 
@@ -121,19 +153,19 @@ flowchart LR
 
 ---
 
-## Crawlee v4 Compatibility Matrix (`@crawlee/http@4.0.0` · `@crawlee/cheerio@4.0.0`)
+## Verification & Compatibility Matrix (`@crawlee/http@4.0.0` · `@crawlee/cheerio@4.0.0`)
 
-Verified continuously on macOS & Linux CI via `just verify`:
+Verified continuously on **macOS `arm64`** and **GitHub Actions Linux `x64` (`ubuntu-latest`)** via `just verify`:
 
 | Capability | Status | Verification & Notes |
 | :--- | :---: | :--- |
 | `IHttpClient.sendRequest(Request, SendRequestOptions): Promise<Response>` | Pass | `instanceof BaseHttpClient`, preserves `session.id` across `AsyncLocalStorage`, lockstep `ISession.retire()` on soft-block |
-| Backpressured Web `ReadableStream` `Response.body` + `AbortSignal` | Pass | Verified `3 × 50 MiB` (`150 MiB`) `O(1)` steady-state streaming + `<200 ms` abort at `5 MiB` + paused-consumer 1-slot permit release |
-| Cookies, redirects (`follow`/`manual`/`error`), cross-origin auth strip | Pass | Inherited from `BaseHttpClient` + mirrored with built-in RFC 6265 `SessionCookieJar` on `@capataina/sluice/fetch` |
-| `HTTP CONNECT`, `HTTPS`, `SOCKS5` / `SOCKS5h` + RFC 1929 auth | Pass | Verified against local Rust `sluice-sim` including wrong-credential rejection |
-| Proxy-vs-Origin fault isolation (`502`/`407` vs `429`/`503`/tarpit/soft-block) | Pass | Enforced circuit-breaker cooldown (`0` dials during open window) + Origin-Aware P2C routing around per-site blocks |
-| HTTP/2 `GOAWAY` single-rollover recovery + L4–L7 header coherence | Pass | Proven live against strict ALPN-`h2` `GOAWAY` server fixture + Chrome/Firefox/Safari wire UA/Sec-CH-UA/JA4/H2 checks |
-| Unmodified `HttpCrawler` & `CheerioCrawler` E2E crawls | Pass | `60/60` `HttpCrawler` + `24/24` `CheerioCrawler` |
+| Backpressured Web `ReadableStream` `Response.body` + `AbortSignal` | Pass | Verified `3 × 50 MiB` (`150 MiB`) `O(1)` steady-state streaming + `<200 ms` abort at `5 MiB` + paused-consumer 1-slot permit release + post-cookie-await abort |
+| Cookies, redirects (`follow`/`manual`/`error`), cross-origin auth strip | Pass | Inherited from `BaseHttpClient`; mirrored on `@capataina/sluice/fetch` with built-in RFC 6265 `SessionCookieJar`, real `tough-cookie` factory, Fetch `credentials` modes, and generation-guarded retirement |
+| `HTTP CONNECT`, `HTTPS`, `SOCKS5` / `SOCKS5h` + RFC 1929 auth | Pass | Verified live against local Rust `sluice-sim`, including typed `PROXY_AUTH_FAILED` & `PROXY_CIRCUIT_OPEN` over N-API |
+| Proxy-vs-Origin fault isolation (`502`/`407` vs `429`/`503`/tarpit/soft-block) | Pass | Enforced circuit-breaker cooldown (`0` dials during open window), Origin-Aware P2C routing, HTTP `502` `excludeProxies` retry failover, credential-distinguished gateway lanes |
+| HTTP/2 `GOAWAY` single-rollover recovery + L4–L7 header coherence | Pass | Proven live against strict ALPN-`h2` `GOAWAY` server fixture + Chrome/Firefox/Safari wire UA/`Sec-CH-UA`/JA4/H2 checks |
+| Unmodified `HttpCrawler`, `CheerioCrawler` & zero-Rust cold `npm pack` | Pass | `60/60` `HttpCrawler` + `24/24` `CheerioCrawler` + cold zero-Crawlee/zero-Rust `npm pack` install (`3.5 MB` tarball) |
 
 ---
 
@@ -142,37 +174,36 @@ Verified continuously on macOS & Linux CI via `just verify`:
 ```text
 Sluice/
 ├── crates/
-│   ├── sluice-core/          Pure Rust engine: session, aimd, coherence, soft_block, proxy_health, pool, stopwatch, substrate, telemetry
+│   ├── sluice-core/          Pure Rust engine (lib.rs 760 LOC + aimd, coherence, soft_block, proxy_health, pool, session, stopwatch, substrate, telemetry, integration_tests)
 │   ├── sluice-napi/          Thin napi-rs v3 bridge + bounded streaming pump + structured error envelopes
 │   └── sluice-sim/           £0 Rust loopback rig: 10 CONNECT + SOCKS5 auth + 20 HTTPS/H2 + JA4 + H2 Akamai + forced GOAWAY
 ├── packages/sluice-http/     @capataina/sluice (Crawlee SluiceHttpClient, /fetch, cookie-jar, typed errors, sluice-top TUI)
-├── benchmarks/               Isolated-process 3-way runner + 4-panel dark/light HTML trace viewer
-├── tests/                    L3 Crawlee HttpCrawler tests + Crawlee v4 & v1.1/v1.2 compat gate
-├── scripts/                  verify-live.mjs opt-in real-internet JA4 + Akamai H2 parity check
-├── results/                  Committed raw 3-repeat traces, CSV rollups & v1.0-research-bundle.json (+ schema validator)
+├── benchmarks/               Isolated-process 3-way runner (3-repeat medians + spreads) + 4-panel dark/light HTML trace viewer
+├── tests/                    L3 Crawlee HttpCrawler tests + Crawlee v4, tough-cookie & Production Pack compat gate
+├── scripts/                  verify-live.mjs opt-in real-internet JA4/H2 + 8-CDN smoke verification
+├── results/                  Committed 3-repeat bundle, CSV rollups, viewer-preview.png & schema validator
 ├── .github/workflows/        ci.yml (Linux x64 verify w/ rust-cache) + release.yml (5-OS N-API prebuild & tarball assembly)
-└── justfile                  Canonical entry points (bash shell, macOS & Linux parity)
+├── LICENSE                   Apache-2.0
+└── justfile                  Canonical bash entry points (macOS & Linux parity)
 ```
 
 ```bash
-just verify         # fmt, clippy -D warnings, tsc, 35 Rust tests, Crawlee HttpCrawler + compat gate, pure-Rust example
-just verify-live    # Opt-in live internet check against tls.peet.ws/api/all (real Chrome vs Firefox JA4 + Akamai H2)
-just bench          # Run £0 4-scenario 3-way comparison -> results/v1.0-research-bundle.json
+just verify         # fmt, clippy -D warnings, tsc, 40 Rust tests, 10 Crawlee/N-API Vitest suites, pure-Rust example
+just verify-live    # Opt-in real-internet check (tls.peet.ws JA4/Akamai H2 + 8-CDN warm reuse smoke)
+just bench          # Run £0 4-scenario 3-way 3-repeat comparison -> results/v1.0-research-bundle.json
 just verify-bundle  # Validate results/v1.0-research-bundle.json schema, 0 JA4/H2 drift & telemetry parity
 just view           # Launch local 4-panel dark/light trace viewer (prints free-port URL + PID)
 ```
 
 ---
 
-## Ubiquitous Glossary, Decisions & Honest Limits
+## Decisions & Honest Limits
 
-- **Origin:** Target website host (`scheme + host + port`).
-- **Proxy endpoint:** Middleman `HTTP CONNECT`, `HTTPS`, or `SOCKS5`/`SOCKS5h` server (credentials always redacted from telemetry).
-- **Lane:** One `(origin, proxy_endpoint)` pair controlled by its own independent AIMD window and soft-block state.
-- **Shard:** One warm BoringSSL/H2 connection pool keyed by `(proxy_endpoint, tls_profile, session_scope, session_generation, ignore_tls_errors, use_http2, rotating_ephemeral)`.
-- **Decisions:** Standalone Crawlee `IHttpClient` + generic `fetch` package over forking Crawlee; `wreq 6.0.0-rc.31` + `wreq-util 3.0.0-rc.14` isolated behind `substrate.rs`; Rust loopback `sluice-sim` for £0 deterministic JA4/H2 proofs; zero database / zero ORM (RAM state + append-only JSONL/CSV/JSON traces).
-- **Honest limits:** Local £0 benchmarks prove networking physics (TLS handshakes, H2 reuse, AIMD isolation, `429` waste, `p95` latency, RSS, and JA4/H2 coherence). They do **not** claim closed-source Cloudflare/Akamai ML IP-reputation bypass or JS challenge execution.
+- **Standalone plugin & generic `fetch` vs. Crawlee fork:** Chosen standalone `@capataina/sluice` implementing Crawlee v4's public `BaseHttpClient` interface alongside zero-Crawlee `@capataina/sluice/fetch` (`apify/crawlee#4570` covers the narrow upstream cache-default fix).
+- **`wreq 6.0.0-rc.31` + `wreq-util 3.0.0-rc.14` behind `substrate.rs`:** Isolated behind a single internal module so BoringSSL/H2 upgrades never touch core state machines; note `wreq` is a release candidate pending 6.0 stable.
+- **Platform verification status:** Live-verified today on **macOS `arm64`** and **Ubuntu Linux `x64` glibc**; `.github/workflows/release.yml` is wired for 5 targets (`darwin-arm64`, `linux-x64-gnu`, `linux-arm64-gnu`, `linux-x64-musl`, `win32-x64-msvc`) including an Alpine Docker smoke test when tagged for release.
+- **Honest anti-bot limits:** Local £0 benchmarks prove networking physics (TLS handshakes, H2 reuse, AIMD isolation, `429` waste, `p95` latency, RSS, and raw `ClientHello` JA4 / H2 Akamai coherence). They do **not** claim closed-source Cloudflare/Akamai ML IP-reputation bypass or JavaScript challenge execution.
 
 ## License
 
-Apache-2.0.
+[Apache-2.0](LICENSE)
