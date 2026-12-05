@@ -1,0 +1,17 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / N-API
+node_modules/
+dist/
+*.node
+.pnpm-store/
+
+# Local overlays & scratch
+README.local.md
+.DS_Store
+*.swp
+.env
+.env.*
