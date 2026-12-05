@@ -1,9 +1,12 @@
 # Sluice — Adaptive Session-Coherent TLS Pool & Congestion-Controlled Proxy Multiplexer
 
 [![CI (Linux x64)](https://github.com/Capataina/Sluice/actions/workflows/ci.yml/badge.svg)](https://github.com/Capataina/Sluice/actions/workflows/ci.yml)
+[![White Paper](https://img.shields.io/badge/White_Paper-PDF-1A73E8.svg)](paper/sluice.pdf)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **Drop-in native Rust BoringSSL (`napi-rs` v3) `fetch()` and Crawlee v4 transport (`@capataina/sluice`) — zero TLS thrashing, Origin-Aware P2C proxy routing, L4–L7 browser coherence, and per-`(origin, proxy)` AIMD pacing.**
+
+**[Read the Technical White Paper (`paper/sluice.pdf`)](paper/sluice.pdf)** — 9-page reproducible report covering proxy-tunnel wire mechanics, L4–L7 fingerprinting, system architecture, 3-repeat multi-proxy benchmarks, and live-internet multi-CDN verification (rebuild with `just paper`).
 
 Hand Sluice your URLs and proxy pool and it handles the transport physics automatically: warm HTTP/2 BoringSSL tunnels per session, realistic weighted Chrome/Safari/Firefox/Edge browser fingerprints with matching `User-Agent` and `Sec-CH-UA*` headers, Origin-Aware Power-of-Two-Choices (P2C) routing that steers around per-website blocks without burning healthy proxies, and surgical per-`(origin, proxy)` AIMD pacing on `429`, `503`, origin tarpits, and WAF soft-blocks.
 
@@ -181,6 +184,7 @@ Sluice/
 ├── benchmarks/               Isolated-process 3-way runner (3-repeat medians + spreads) + 4-panel dark/light HTML trace viewer
 ├── tests/                    L3 Crawlee HttpCrawler tests + Crawlee v4, tough-cookie & Production Pack compat gate
 ├── scripts/                  verify-live.mjs opt-in real-internet JA4/H2 + 8-CDN smoke verification
+├── paper/                    Reproducible Technical White Paper (sluice.tex, generate_figures.py, vector PDFs, sluice.pdf)
 ├── results/                  Committed 3-repeat bundle, CSV rollups, viewer-preview.png & schema validator
 ├── .github/workflows/        ci.yml (Linux x64 verify w/ rust-cache) + release.yml (5-OS N-API prebuild & tarball assembly)
 ├── LICENSE                   Apache-2.0
@@ -193,6 +197,7 @@ just verify-live    # Opt-in real-internet check (tls.peet.ws JA4/Akamai H2 + 8-
 just bench          # Run £0 4-scenario 3-way 3-repeat comparison -> results/v1.0-research-bundle.json
 just verify-bundle  # Validate results/v1.0-research-bundle.json schema, 0 JA4/H2 drift & telemetry parity
 just view           # Launch local 4-panel dark/light trace viewer (prints free-port URL + PID)
+just paper          # Regenerate vector PDF figures from results/v1.0-research-bundle.json and compile paper/sluice.pdf
 ```
 
 ---

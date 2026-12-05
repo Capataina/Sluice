@@ -1,0 +1,422 @@
+% Sluice: Adaptive Session-Coherent TLS Pool and Congestion-Controlled Proxy Multiplexer
+% Single-column technical report styled after Google / DeepMind reports.
+% Compiles reproducibly under Tectonic via `just paper`.
+
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[letterpaper,left=0.86in,right=0.86in,top=0.82in,bottom=0.86in,headheight=14pt,headsep=11pt,footskip=21pt]{geometry}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setmainfont{texgyrepagella}[
+  Extension=.otf,
+  UprightFont=*-regular,
+  BoldFont=*-bold,
+  ItalicFont=*-italic,
+  BoldItalicFont=*-bolditalic
+]
+\setsansfont{texgyreheros}[
+  Extension=.otf,
+  UprightFont=*-regular,
+  BoldFont=*-bold,
+  ItalicFont=*-italic,
+  BoldItalicFont=*-bolditalic
+]
+\setmonofont{texgyrecursor}[
+  Extension=.otf,
+  Scale=0.85,
+  UprightFont=*-regular,
+  BoldFont=*-bold
+]
+\setmathfont{texgyrepagella-math.otf}
+
+\usepackage[protrusion=true,expansion=false]{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{lastpage}
+\usepackage{titlesec}
+\usepackage{placeins}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[font={small,sf},labelfont={bf,sf},skip=4pt]{caption}
+\usepackage[colorlinks=true,linkcolor=SluiceBlue,citecolor=SluiceBlue,urlcolor=SluiceBlue]{hyperref}
+
+% Muted Google Material 600/700 palette (matching paper/generate_figures.py)
+\definecolor{SluiceBlue}{HTML}{1A73E8}
+\definecolor{SluiceAmber}{HTML}{E37400}
+\definecolor{SluiceGrey}{HTML}{5F6368}
+\definecolor{SluiceGreen}{HTML}{1E8E3E}
+\definecolor{SluiceRed}{HTML}{D93025}
+\definecolor{GridBorder}{HTML}{E8EAED}
+\definecolor{CardFill}{HTML}{F8F9FA}
+\definecolor{InkDark}{HTML}{202124}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3.6pt}
+\linespread{1.025}
+\emergencystretch=1.6em
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\bottomfraction}{0.70}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.75}
+
+\titleformat{\section}{\sffamily\bfseries\large\color{InkDark}}{\thesection}{0.65em}{}
+\titleformat{\subsection}{\sffamily\bfseries\normalsize\color{InkDark}}{\thesubsection}{0.55em}{}
+\titlespacing*{\section}{0pt}{8.5pt}{2.8pt}
+\titlespacing*{\subsection}{0pt}{6.0pt}{2.0pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{GridBorder}\leaders\hrule height \headrulewidth\hfill}}
+\fancyhead[L]{\sffamily\fontsize{8.2}{10}\selectfont\color{SluiceGrey}Sluice: Adaptive Session-Coherent TLS Pool and Congestion-Controlled Proxy Multiplexer}
+\fancyhead[R]{\sffamily\fontsize{8.2}{10}\selectfont\color{SluiceGrey}Technical Report}
+\fancyfoot[C]{\sffamily\fontsize{8.2}{10}\selectfont\color{SluiceGrey}Page \thepage\ of \pageref{LastPage}}
+
+\fancypagestyle{firstpage}{
+  \fancyhf{}
+  \renewcommand{\headrulewidth}{0pt}
+  \fancyfoot[C]{\sffamily\fontsize{8.2}{10}\selectfont\color{SluiceGrey}Page \thepage\ of \pageref{LastPage}}
+}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\spread}[1]{{\color{SluiceGrey}\fontsize{6.6}{8}\selectfont[#1]}}
+
+\begin{document}
+\thispagestyle{firstpage}
+
+% --------------------------- Front-Matter Header ---------------------------
+{\raggedright\sffamily\fontsize{17.0}{20.5}\selectfont\bfseries\color{InkDark}
+Sluice: Adaptive Session-Coherent TLS Pool and\\Congestion-Controlled Proxy Multiplexer\par}
+\vspace{3.5pt}
+{\sffamily\fontsize{9.3}{12}\selectfont\color{SluiceGrey}
+\textbf{\color{InkDark}Ata Caner Cetinkaya} \quad$\cdot$\quad
+Sluice Open-Source Project \quad$\cdot$\quad
+December 2026 \quad$\cdot$\quad
+\href{https://github.com/Capataina/Sluice}{\code{github.com/Capataina/Sluice}}\par}
+\vspace{5pt}
+
+\begin{tcolorbox}[
+  colback=CardFill,
+  colframe=GridBorder,
+  arc=3pt,
+  boxrule=0.6pt,
+  left=9pt,right=9pt,top=6.5pt,bottom=6.5pt,
+  fontupper=\fontsize{9.1}{12.0}\selectfont
+]
+{\sffamily\bfseries\color{SluiceBlue}Abstract}\quad
+Production web crawlers and AI ingestion pipelines typically multiplex dozens to thousands of target websites across a small shared pool of proxy IP addresses. Existing Node.js HTTP transports such as Crawlee v4's \code{ImpitHttpClient} treat the transport as a stateless request executor backed by a small fixed client cache. At real concurrency, that design exposes three coupled failures: cache eviction and \code{cookieJar} collisions that drop warm HTTP/2 connections on nearly every request, silent cross-layer identity drift across TLS, HTTP/2, and HTTP headers, and global-only throttling that lets one rate-limiting or tarpitting origin starve healthy sibling websites sharing the same proxy. We present \textbf{Sluice}, a native Rust BoringSSL transport (\code{sluice-core} + \code{napi-rs} v3) that unifies a RAM-bounded active-pinned TLS shard pool with deterministic per-session L4 to L7 coherence, Origin-Aware Power-of-Two-Choices (P2C) proxy routing, zero-DOM WAF soft-block feedback, and per-\code{(origin, proxy)} AIMD congestion control behind drop-in Crawlee v4 (\code{BaseHttpClient}) and standalone WHATWG \code{fetch()} interfaces. Across four reproducible multi-proxy loopback workloads (three repeats each, server-verified TLS and HTTP/2 auditing), Sluice cuts server-observed TLS handshakes by \textbf{16.5$\times$ to 26.6$\times$}, lifts healthy-domain goodput by \textbf{4.1$\times$ to 4.8$\times$} over stock Crawlee v4 (and \textbf{1.3$\times$ to 1.9$\times$} over PR~\#4570), reduces \code{429} waste by \textbf{3.9$\times$} while delivering \textbf{99.6\%} of hot-origin requests (vs.\ 56.6\% for PR~\#4570), holds \textbf{0/0} JA4 and Akamai HTTP/2 drift, and passes live-internet verification across eight production CDNs.
+\end{tcolorbox}
+
+% ----------------------------- 1. Introduction -----------------------------
+\section{Introduction}
+
+High-throughput HTTP crawlers, price monitors, and LLM web-ingestion workers rarely buy one proxy IP per target website. A typical deployment maintains 10 to 50 clean ISP or sticky residential proxy endpoints and runs hundreds of concurrent crawl sessions across hundreds of target origins~\cite{crawlee,rfc9113}. At that scale, crawler speed and block rates come down to three networking details: keeping encrypted HTTP/2 connections warm per origin, presenting one coherent browser identity from TLS through HTTP headers within each session, and isolating origin-specific rate limits from proxy-level failures.
+
+Stateless HTTP client adapters break all three properties when embedded in multi-domain crawlers. In Crawlee v4~\cite{crawlee}, the default Rust-backed \code{ImpitHttpClient}~\cite{impit} caps its internal client LRU cache at 10 entries (\code{apify/crawlee\#4284}~\cite{crawlee4284}) and enforces cookie-jar isolation via object-reference equality after stripping \code{cookieJar} from its cache key. Measuring stock Crawlee v4 against a deterministic 10-proxy, 20-origin HTTPS/HTTP2 testbed reveals three concrete failure modes:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.8pt,topsep=1.2pt]
+  \item \textbf{TLS and HTTP/2 connection thrashing.} Under 30 to 50 concurrent sessions sharing 10 proxies, stock Crawlee v4 performs \textbf{1,992 to 2,275} full server-observed TLS handshakes per 2,000 requests (0.0\% to 17.1\% warm reuse). Raising the LRU limit to 256 (\code{apify/crawlee\#4570}~\cite{crawlee4570}) recovers single-session workloads, yet sibling sessions sharing a \code{(proxy, browser)} tuple still evict each other on the \code{cookieJar} mismatch, forcing \textbf{596} cold handshakes in the 50-session thrash workload.
+  \item \textbf{Coarse blast radius under origin rate limits and tarpits.} Crawlee's \code{AutoscaledPool} throttles concurrency globally rather than per \code{(origin, proxy)} lane (\code{apify/crawlee\#3833}~\cite{crawlee3833}), and \code{SessionPool} retires sessions at proxy scope. When two hot origins enforce a 15~req/s token bucket with \code{Retry-After: 1s}, PR~\#4570 emits \textbf{1,235} wasted \code{429} responses and abandons \textbf{43.4\%} (217/500) of hot requests.
+  \item \textbf{Cross-layer identity and routing blind spots.} Evicted clients drop TLS resumption state, mismatched \code{User-Agent} or leaked \code{Sec-CH-UA} headers contradict the BoringSSL JA4~\cite{ja4} and Akamai HTTP/2~\cite{akamai_h2} handshake, and global proxy selection keeps sending new requests for a throttled site back through the exact proxy that site just soft-blocked.
+\end{enumerate}
+
+\textbf{Sluice} addresses all three issues inside a single Rust core (\code{crates/sluice-core}) bridged to Node.js via \code{napi-rs} v3~\cite{napirs} without forking Crawlee. Figure~\ref{fig:headline} summarises median healthy-domain goodput across all four multi-proxy scenarios with three-repeat \code{[min, max]} ranges.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_headline_goodput.pdf}
+  \caption{\textbf{Sluice lifts healthy-domain goodput by 4.1$\times$ to 4.8$\times$ over stock Crawlee v4 and 1.3$\times$ to 1.9$\times$ over PR~\#4570 across every scenario.} Three-repeat medians with \code{[min, max]} error bars (\code{2,000} requests/scenario, 10 HTTP CONNECT proxies, 20 HTTPS/H2 origins; higher bar is faster). Direct labels show Sluice goodput and speedup multiplier over Stock Crawlee v4. All figures derive directly from \code{results/v1.0-research-bundle.json}.}
+  \label{fig:headline}
+\end{figure}
+
+% ----------------------------- 2. Background -----------------------------
+\section{Background: Proxy Tunnels, Fingerprints, and Why Fixed Caches Break}
+
+Readers unfamiliar with web-scraping transports often treat an HTTP client as a thin socket wrapper. Three underlying wire mechanics explain why multi-proxy crawlers fail in ways ordinary API clients never hit.
+
+\textbf{What actually happens on the wire over an HTTPS proxy.} When a crawler fetches \code{https://shop.example/page-1} through an HTTP proxy, it cannot simply send \code{GET /page-1}. First, it opens a TCP connection to the proxy and sends \code{HTTP CONNECT shop.example:443} so the proxy dials a raw TCP tunnel to the origin. Second, the crawler runs a full TLS~1.3 handshake straight through that tunnel with the website's edge CDN, negotiating HTTP/2 via ALPN. On a residential proxy, this cold setup takes 40 to 150~ms even when the page itself renders in 12~ms. If the crawler keeps that HTTP/2 connection warm for \code{page-2} on the same origin through the same proxy, TCP, CONNECT, and TLS drop to \textbf{0~ms} and multiple pages multiplex over one encrypted socket.
+
+\textbf{What anti-bot fingerprints cross-check across layers.} Modern edge WAFs (Cloudflare, Akamai, DataDome) inspect three protocol layers simultaneously and reject contradictions:
+\begin{itemize}[leftmargin=1.4em,itemsep=1.2pt,topsep=1.2pt]
+  \item \emph{TLS layer (JA4~\cite{ja4}):} hashes TLS version, cipher suites, extension list, signature algorithms, and ALPN values from the raw \code{ClientHello} packet. Node.js's default OpenSSL stack produces a fingerprint that matches no real browser; impersonating Chrome~136 or Firefox~136 requires BoringSSL~\cite{boringssl} with exact cipher and extension order.
+  \item \emph{HTTP/2 layer (Akamai H2~\cite{akamai_h2}):} hashes the initial \code{SETTINGS} frame, \code{WINDOW\_UPDATE} increment, and pseudo-header order (\code{m,a,s,p} for Chrome vs.\ \code{m,p,a,s} for Firefox).
+  \item \emph{HTTP header layer (L7):} checks \code{User-Agent} and Client Hints (\code{Sec-CH-UA*}). Sending Firefox's \code{User-Agent} or leaking Chromium \code{Sec-CH-UA} headers over a Chrome BoringSSL handshake flags automation immediately, even on a residential IP.
+\end{itemize}
+
+\textbf{Why Crawlee's fixed cache and \code{cookieJar} check thrash warm pipes.} Stock Crawlee's transport defaults are reasonable for single-domain Apify Actors running inside 256 to 512~MiB containers. Inside \code{ImpitHttpClient.\#getClient()}, each request derives a cache key from proxy URL and browser options after excluding \code{cookieJar}. If a cached client matches that key, Crawlee checks \code{existingClient.cookieJar === cookieJar}. When two sibling sessions \code{s-1} and \code{s-2} share \code{(proxy-3, chrome)} with separate cookie jars, every request from \code{s-2} hits \code{s-1}'s cached \code{Impit} instance, fails reference equality, discards it, and constructs a fresh TLS client. Discarding the client closes every open TCP socket, CONNECT tunnel, TLS session, and multiplexed HTTP/2 connection inside it. Even after PR~\#4570 raises \code{maxClientCacheSize} from 10 to 256, the key collision still fires whenever sibling sessions share a proxy.
+
+\textbf{Two distinct layers of TLS reuse, and proxy vs.\ origin faults.} One BoringSSL client shard pinned to \code{(proxy, tls\_profile, session\_id, generation)} carries a fixed browser identity and can talk to 20 websites at once. Inside that shard, each physical encrypted HTTP/2 pipe is strictly per destination origin (\code{proxy-3 -> origin-01:443}); it cannot cross origins, yet it serves hundreds of pages on that origin with zero repeat handshakes (Figure~\ref{fig:reuse}). Likewise, multi-domain scraping faces two separate failure classes: \emph{proxy-layer faults} (HTTP \code{407} auth errors, \code{502} CONNECT tunnel failures, pre-TLS TCP resets, SOCKS5 errors) and \emph{origin-layer congestion} (HTTP \code{429}, \code{503}, 1.2~s tarpits, and WAF soft-block headers like \code{cf-mitigated: challenge} on HTTP \code{200}/\code{403}). Suppose 10 proxies crawl 20 websites and websites~1--2 start returning \code{429}s while websites~3--20 stay healthy. Retiring the proxy burns a clean IP across 19 healthy sites; global backoff slows all 20 sites. Isolating congestion per \code{(origin, proxy)} lane keeps healthy sites at full speed while braking only the two hot sites.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_reuse_and_handshakes.pdf}
+  \caption{\textbf{Session-scoped sharding sustains 94.0\% to 96.9\% warm socket reuse and cuts server TLS handshakes by 16.5$\times$ to 26.6$\times$.} Panel~(a) plots warm connection reuse percentage (higher is better). Panel~(b) plots TLS handshake reduction factor relative to Stock Crawlee v4 (\code{stock\_hs / candidate\_hs}, right is better). Even with PR~\#4570's 256-slot cache, 50-session proxy sharing drops PR~\#4570 to 70.2\% warm reuse (596 handshakes), whereas Sluice stays flat at 95.0\% (105 handshakes, spread 104--105).}
+  \label{fig:reuse}
+\end{figure}
+
+% ----------------------------- 3. System Design -----------------------------
+\section{System Design: Unified Data Plane and Control Plane}
+
+Sluice places connection pooling (Data Plane) and session, proxy, and congestion control (Control Plane) inside one native Rust engine (\code{crates/sluice-core}, 760 lines in \code{lib.rs} plus focused state-machine modules). Keeping both planes inside Rust lets the AIMD controller observe exact socket-setup versus origin-wait timings on every request and feed live lane state directly back into proxy selection without crossing the Node.js FFI boundary. Figure~\ref{fig:arch} traces the six-stage pipeline.
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=4.2mm and 4.8mm,
+  stage/.style={
+    rectangle, rounded corners=2.5pt, draw=SluiceBlue!75, fill=SluiceBlue!6,
+    minimum height=11.5mm, text width=22.5mm, align=center,
+    font=\sffamily\fontsize{7.4}{8.8}\selectfont\color{InkDark}
+  },
+  guard/.style={
+    rectangle, rounded corners=2.5pt, draw=SluiceRed!75, fill=SluiceRed!6,
+    minimum height=8.8mm, text width=36mm, align=center,
+    font=\sffamily\fontsize{7.1}{8.5}\selectfont\color{SluiceRed!90!black}
+  },
+  arr/.style={-{Stealth[length=2.1mm,width=1.5mm]}, line width=0.75pt, color=InkDark!75},
+  fb/.style={-{Stealth[length=2.1mm,width=1.5mm]}, line width=0.7pt, dashed, color=SluiceGreen!85!black},
+  p2cfb/.style={-{Stealth[length=2.1mm,width=1.5mm]}, line width=0.7pt, dashed, color=SluiceAmber!90!black},
+  redarr/.style={-{Stealth[length=2.1mm,width=1.5mm]}, line width=0.7pt, color=SluiceRed!85!black}
+]
+  \node[stage] (p2c) {\textbf{1. Origin-Aware P2C}\\Global EWMA +\\lane penalty};
+  \node[stage, right=of p2c] (sess) {\textbf{2. Session Stamp}\\Immutable \code{(proxy,}\\JA4, H2, gen)};
+  \node[stage, right=of sess] (coh) {\textbf{3. L4--L7 Guard}\\UA \& \code{Sec-CH-UA}\\warn / enforce};
+  \node[stage, right=of coh] (aimd) {\textbf{4. AIMD Lane}\\\code{(origin, proxy)}\\cwnd + \code{Retry-After}};
+  \node[stage, right=of aimd] (pool) {\textbf{5. Shard Pool}\\BoringSSL / H2\\active-pinned LRU};
+  \node[stage, right=of pool] (sb) {\textbf{6. Head Hook}\\Soft-block +\\3-Stopwatch};
+
+  \draw[arr] (p2c) -- (sess);
+  \draw[arr] (sess) -- (coh);
+  \draw[arr] (coh) -- (aimd);
+  \draw[arr] (aimd) -- (pool);
+  \draw[arr] (pool) -- (sb);
+
+  % ProxyHealthRegistry cleanly below Stage 4 with zero crossing lines
+  \node[guard, below=6.8mm of aimd] (cb) {\textbf{ProxyHealthRegistry}\\407 / 502 / pre-TLS circuit-breaker};
+  \draw[redarr, dashed] (pool.south) |- (cb.east)
+    node[pos=0.72, below, font=\sffamily\fontsize{6.6}{7.8}\selectfont\color{SluiceRed!85!black}]{proxy fault only};
+  \draw[redarr] (cb.north) -- (aimd.south)
+    node[midway, right, font=\sffamily\fontsize{6.5}{7.6}\selectfont\color{SluiceRed!85!black}]{fail-fast};
+  \draw[redarr] (cb.west) -| (p2c.south)
+    node[pos=0.25, below, font=\sffamily\fontsize{6.6}{7.8}\selectfont\color{SluiceRed!85!black}]{exclude open circuits};
+
+  % Green origin feedback above Stages 4-6
+  \draw[fb] (sb.north) -- ++(0,4.2mm) -| (aimd.north east)
+    node[pos=0.25, above, font=\sffamily\fontsize{6.7}{7.8}\selectfont\color{SluiceGreen!80!black}]{\code{origin\_ttfb\_ms} + 429/503 + soft-block (zero cold setup)};
+
+  % Amber lane penalty feedback above Stages 1-4
+  \draw[p2cfb] (aimd.north west) ++(2mm,0) -- ++(0,7.8mm) -| (p2c.north)
+    node[pos=0.25, above, font=\sffamily\fontsize{6.7}{7.8}\selectfont\color{SluiceAmber!85!black}]{\code{lane\_routing\_penalty(origin, proxy)}};
+\end{tikzpicture}%
+}
+\caption{\textbf{Sluice unified Data-Plane and Control-Plane pipeline.} Explicit sessions pin \code{(proxy, tls\_profile, generation)} immutably at birth via Origin-Aware P2C (Stages~1--2). The coherence guard repairs cross-layer header mismatches (Stage~3). Per-\code{(origin, proxy)} AIMD governs concurrency strictly from origin-only TTFB and response-head challenge signals (Stages~4--6), while \code{ProxyHealthRegistry} isolates proxy-level faults without penalising sibling origins.}
+\label{fig:arch}
+\end{figure}
+
+\textbf{Origin-Aware P2C proxy routing and weighted browser profiles.} When a caller passes a proxy pool (\code{proxies}) without pinning an explicit per-request proxy, Sluice picks a proxy via three-tier Power-of-Two-Choices (P2C)~\cite{p2c}. Tier~1 restricts probes to proxies that are globally healthy in \code{ProxyHealthRegistry} (circuit closed) and unblocked on the target origin in \code{AimdController::lane\_routing\_penalty()}; Tier~2 falls back to globally healthy proxies; Tier~3 falls back to the full pool. Two deterministic splitmix64 probes compare \code{global\_ewma\_connect\_ms + lane\_penalty} and pick the lower score. For stateful sessions, P2C runs \emph{once at session birth} and pins the result immutably in \code{SessionRegistry} so cookies never jump IPs mid-session; for sessionless calls, it steers around per-site blocks on every request. Likewise, \code{tlsProfiles: 'auto'} assigns each new session a deterministic profile from a 20-slot desktop distribution (Chrome~136 35\%, Chrome~142 25\%, Safari~18 15\%, Firefox~136 10\%, Edge~136 10\%, Firefox~144 5\%) backed by BoringSSL via \code{wreq}~\cite{wreq,boringssl}.
+
+\textbf{Active-pinned RAM-bounded sharding and rotating proxy mode.} \code{ShardedTlsPool} keys each BoringSSL client by proxy URL, TLS profile, session scope and generation, TLS verification flag, HTTP/2 mode, and rotating-ephemeral flag. Borrowing a shard returns an RAII \code{ShardLease} that increments an atomic pin count so LRU reclamation never evicts an active tunnel; any temporary memory overshoot is reclaimed as soon as the lease drops. For rotating residential proxy gateways whose exit IP rotates only on fresh TCP dials, \code{proxyMode: 'rotating'} sets \code{pool\_max\_idle\_per\_host(0)} on sessionless shards while keeping warm reuse for explicit sticky sessions.
+
+\textbf{Zero-copy backpressured streaming and standalone \code{fetch()}.} Across the Rust-to-V8 N-API v3 boundary (\code{sluice-napi}), \code{sendStream()} pumps chunks through a bounded \code{mpsc::channel(8)} that holds both \code{LanePermit} and \code{ShardLease} alive until completion or cancellation, racing every send against a \code{CancellationToken} so aborted consumers release their lane slot immediately. In Node.js, \code{SluiceHttpClient} extends Crawlee v4's \code{BaseHttpClient} (propagating \code{options.session.id} via \code{AsyncLocalStorage} and retiring Crawlee's \code{ISession} in lockstep on native soft-block retirement). For non-Crawlee stacks, \code{@capataina/sluice/fetch} ships a standalone WHATWG \code{fetch()} adapter with Fetch \code{credentials} modes, an RFC~6265~\cite{rfc6265} per-session cookie jar (plus a strict 1/2-arg \code{tough-cookie}~\cite{toughcookie} adapter), idempotent \code{excludeProxies} failover retries, and typed \code{SluiceTransportError} codes.
+
+\subsection{Eliminating Silent Transport and Measurement Traps}
+
+Four rounds of blind cross-family code audits (52 defects fixed and locked with regression tests) uncovered subtle failure modes that naive implementations routinely miss:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.8pt,topsep=1.2pt]
+  \item \textbf{Cold handshake latency poisoning tarpit detection.} A fresh HTTP CONNECT + TLS handshake through a residential proxy takes 60 to 150~ms even when the website answers in 12~ms. Feeding total TTFB into EWMA tarpit detection causes false AIMD backoffs on every cold dial. Sluice injects a Tower \code{TimingConnectorLayer} backed by a Tokio task-local \code{RequestConnectSlot} so each request attributes cold setup strictly to itself (\code{Stopwatch~A+B}) and feeds \emph{only} \code{origin\_ttfb\_ms} (\code{Stopwatch~C}) into AIMD.
+  \item \textbf{Lost wake-ups and body-stall signal loss.} Naive \code{Notify} queueing can drop a permit wake-up between mutex drop and \code{.await}; pinning and calling \code{notified.as\_mut().enable()} before locking the lane mutex removes the race. Likewise, buffered \code{execute\_with\_head\_hook()} applies AIMD, soft-block, and retirement feedback as soon as response headers arrive, so a stalling or resetting body never drops WAF signals.
+  \item \textbf{Credential-distinguished gateway collisions.} Residential proxy vendors often select distinct exit IPs via usernames on one gateway host (\code{user-s1@gate:7000} vs.\ \code{user-s2@gate:7000}). Keying AIMD lanes or proxy health by the redacted display URL conflates separate exit IPs into one shared cooldown. Sluice hashes the full raw proxy URL into a private \code{proxy\_id} key while exposing only redacted strings in errors and telemetry.
+  \item \textbf{Generation races on retirement and public-suffix supercookies.} Without generation guards, a late soft-block response from session generation~1 could retire a freshly rebound generation~2 (or write stale \code{Set-Cookie} headers into its jar). Both \code{retire\_if\_generation()} and \code{createSluiceFetch()}'s monotonic cookie-jar generation counter discard stale completions, while \code{SessionCookieJar} rejects single-label TLDs, IP literals, and common multi-label public suffixes such as \code{co.uk}.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\small
+\renewcommand{\arraystretch}{1.14}
+\begin{tabularx}{\textwidth}{@{} >{\sffamily\bfseries\raggedright\arraybackslash}p{3.4cm} >{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}X @{}}
+\toprule
+{\sffamily\bfseries Invariant} & {\sffamily\bfseries Enforcement Seam} & {\sffamily\bfseries Failure Mode Prevented} \\
+\midrule
+Zero identity drift & \code{SessionRegistry} + \code{coherence.rs} & Mid-session proxy, JA4, H2 \code{SETTINGS}, UA, or \code{Sec-CH-UA} whiplash. \\
+Origin-only AIMD input & \code{TimingConnectorLayer} task-local slot & Laggy proxy cold setups falsely triggering origin tarpit backoffs. \\
+Surgical fault isolation & \code{ProxyHealthRegistry} vs.\ \code{AimdController} & One \code{429}/soft-block burning a proxy across 19 healthy sibling origins. \\
+Worker-pool liveness & \code{maxQueueWaitMs} + \code{LANE\_COOLDOWN} & Long \code{Retry-After} pauses starving flat Crawlee \code{AutoscaledPool} slots. \\
+Generation-safe retire & \code{retire\_if\_generation} + jar gen counter & Late responses evicting replacement shards or restoring burned cookies. \\
+Credential redaction & Private \code{proxy\_id} hash + \code{redact\_proxy\_url} & Proxy usernames/passwords leaking into JSONL traces, snapshots, or errors. \\
+\bottomrule
+\end{tabularx}
+\caption{\textbf{Core transport invariants enforced by Sluice.} Every invariant has at least one dedicated Rust or Crawlee v4 regression test verified in both macOS and Linux CI.}
+\label{tab:invariants}
+\end{table}
+
+\subsection{Live Diagnostics and Trace Visualization}
+
+Telemetry relies on lock-free atomics (enforcing the exact identity \code{requests\_total} $=$ \code{warm\_hits} $+$ \code{cold\_handshakes} at snapshot time), \code{HdrHistogram}~\cite{hdrhistogram} quantiles, and a dedicated OS thread (\code{sluice-trace-io}) draining a bounded \code{sync\_channel(4096)} via non-blocking \code{try\_send()} so disk I/O never stalls Tokio workers or V8. Figure~\ref{fig:viewer} shows the self-contained four-panel trace viewer rendered from our committed \code{storm429} bundle, alongside an opt-in inline ANSI \code{stderr} board (\code{trace: 'terminal'}).
+
+\begin{figure}[!hb]
+  \centering
+  \includegraphics[width=0.90\textwidth]{../results/viewer-preview.png}
+  \caption{\textbf{Real four-panel dark-mode trace viewer rendered from the committed \code{storm429} bundle (\code{v1.0-standard-2026-12-05T19-38-10}).} Panel~01 contrasts Stock and PR~\#4570 \code{429} spikes against Sluice's sustained healthy goodput; Panel~02 shows Sluice's per-lane AIMD \code{cwnd} holding healthy origins (green) at 7 while braking hot origins (red) to 1--2; Panel~03 plots server-observed TLS handshakes and 3-Stopwatch latency decomposition (\code{91.6 ms} cold setup p95 vs.\ \code{15.7 ms} origin TTFB p95, \code{0} dropped trace events); Panel~04 confirms \code{0/0} server-observed JA4 and H2 Akamai drift.}
+  \label{fig:viewer}
+\end{figure}
+
+% ----------------------------- 4. Evaluation -----------------------------
+\FloatBarrier
+\section{Experimental Evaluation}
+
+\textbf{Testbed, simulator, and fairness protocol.} All loopback benchmarks run on Apple~M5 (10~cores, 32~GiB RAM, macOS \code{darwin-arm64}, Node~\code{v26.14.0}, Rust~\code{1.96.0}) against our deterministic Rust loopback simulator (\code{crates/sluice-sim}). The simulator spawns 10 \code{HTTP CONNECT} proxies with deterministic seeded cold setup delays (40 to 90~ms), one RFC~1929~\cite{rfc1929} authenticated \code{SOCKS5} proxy, 20 \code{tokio-rustls} + \code{hyper} HTTP/2+1.1 HTTPS origins (12~ms base origin TTFB), and a dedicated ALPN-\code{h2} forced-\code{GOAWAY} fixture. On every accepted TCP connection, the origin peeks raw \code{ClientHello} bytes to compute the exact server-observed FoxIO JA4 hash~\cite{ja4} and incrementally parses the decrypted HTTP/2 client preface, \code{SETTINGS}, and \code{WINDOW\_UPDATE} frames across arbitrary TLS record splits to compute the wire Akamai H2 fingerprint~\cite{akamai_h2}.
+
+Every candidate (Stock Crawlee v4 \code{maxClientCacheSize: 10}, Crawlee + PR~\#4570 \code{maxClientCacheSize: 256}, and Sluice \code{v1.0.0}) runs in a fresh isolated Node child process across four 2,000-request scenarios repeated three times (\code{just bench}), using identical domain-aware concurrency splits (32 healthy workers, 8 hot workers). All handshake counts, \code{429} counts, and drift audits come from server-side counters. Table~\ref{tab:scorecard} reports the complete three-repeat medians and \code{[min, max]} spreads.
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.8pt}
+\renewcommand{\arraystretch}{1.16}
+\begin{tabular}{@{} l l r r r r r r r c @{}}
+\toprule
+{\sffamily\bfseries Scenario} & {\sffamily\bfseries Transport} & {\sffamily\bfseries TLS HS [min--max]} & {\sffamily\bfseries Warm} & {\sffamily\bfseries 429s} & {\sffamily\bfseries Hot 200} & {\sffamily\bfseries Healthy req/s} & {\sffamily\bfseries H.\ p95} & {\sffamily\bfseries RSS} & {\sffamily\bfseries JA4/H2} \\
+\midrule
+\textbf{Clean} & Stock v4 (10) & 1,992 \spread{1987--1993} & 0.4\% & 0 & 200/200 & 378.2 \spread{377--379} & 109.0 & 92.1 & 0 / 0 \\
+(20 origins, & PR~\#4570 (256) & 201 \spread{138--326} & 90.0\% & 0 & 200/200 & 1,364.4 \spread{1132--1535} & 93.8 & 102.1 & 0 / 0 \\
+30 sessions) & \textbf{Sluice v1.0} & \textbf{75} \spread{75--75} & \textbf{96.9\%} & \textbf{0} & \textbf{200/200} & \textbf{1,824.0} \spread{1788--1861} & \textbf{17.7} & \textbf{89.0} & \textbf{0 / 0} \\
+\midrule
+\textbf{Thrash} & Stock v4 (10) & 2,000 \spread{1995--2000} & 0.0\% & 0 & 200/200 & 378.4 \spread{378--379} & 108.8 & 94.2 & 0 / 0 \\
+(50 sessions, & PR~\#4570 (256) & 596 \spread{520--634} & 70.2\% & 0 & 200/200 & 903.3 \spread{903--979} & 99.3 & 98.9 & 0 / 0 \\
+10 proxies) & \textbf{Sluice v1.0} & \textbf{105} \spread{104--105} & \textbf{95.0\%} & \textbf{0} & \textbf{200/200} & \textbf{1,673.6} \spread{1659--1675} & \textbf{21.3} & \textbf{91.2} & \textbf{0 / 0} \\
+\midrule
+\textbf{429 Storm}$^*$ & Stock v4 (10) & 2,275 \spread{2270--2282} & 17.1\% & 869 & 376/500 & 383.9 \spread{383--385} & 110.2 & 98.2 & 0 / 0 \\
+(15~rps hot, & PR~\#4570 (256) & 332 \spread{324--504} & 89.0\% & 1,235 & 283/500 & 1,271.2 \spread{1151--1281} & 93.7 & 111.9 & 0 / 0 \\
+\code{Retry-After}) & \textbf{Sluice v1.0} & \textbf{122} \spread{121--122} & \textbf{94.8\%} & \textbf{317} & \textbf{498/500} & \textbf{1,588.8} \spread{1580--1593} & \textbf{63.9} & \textbf{92.7} & \textbf{0 / 0} \\
+\midrule
+\textbf{Tarpit} & Stock v4 (10) & 2,000 \spread{1877--2000} & 0.0\% & 0 & 500/500 & 385.0 \spread{383--386} & 109.5 & 88.6 & 0 / 0 \\
+(1.2~s hot & PR~\#4570 (256) & 310 \spread{247--493} & 84.5\% & 0 & 500/500 & 1,139.5 \spread{1017--1268} & 102.4 & 102.3 & 0 / 0 \\
+TTFB) & \textbf{Sluice v1.0} & \textbf{121} \spread{121--122} & \textbf{94.0\%} & \textbf{0} & \textbf{500/500} & \textbf{1,656.5} \spread{1632--1689} & \textbf{67.0} & \textbf{90.2} & \textbf{0 / 0} \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Complete three-repeat benchmark scorecard (\code{v1.0-standard-2026-12-05T19-38-10}).} Medians with [min--max] ranges across three isolated child-process runs (\code{H.\ p95} in ms; \code{RSS} in MiB; \code{JA4/H2} = server-observed drift violations). $^*$In \code{storm429}, delivering 500 hot requests under a 15~rps bucket carries a 33~s physical floor; Sluice's total run takes 60.9~s to complete 498/500 hot \code{200}s while draining all 1,500 healthy requests at 1,588.8~req/s, whereas PR~\#4570 exits in 9.3~s by abandoning 43.4\% (217/500) of hot requests.}
+\label{tab:scorecard}
+\end{table}
+
+\textbf{Variance stability and \code{storm429} pacing physics.} Beyond higher medians, Sluice shows much tighter run-to-run variance than PR~\#4570: in \code{clean}, Sluice recorded 75 [75--75] handshakes across all three repeats versus PR~\#4570's 201 [138--326] because deterministic shard pinning removes LRU timing jitter. Figure~\ref{fig:storm} details the \code{storm429} delivery trade-off alongside Sluice's live per-lane AIMD window isolation, and Figure~\ref{fig:latency} plots healthy-origin p95 latency speedups (\textbf{1.6$\times$ to 6.2$\times$} faster than Stock, versus 1.1$\times$ to 1.2$\times$ for PR~\#4570).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_storm_and_aimd.pdf}
+  \caption{\textbf{Per-lane AIMD turns a 429 storm from 43.4\% dropped hot requests into 99.6\% delivery while keeping sibling lanes wide open.} Panel~(a) compares hot-origin \code{200} delivery rate and wasted \code{429}s (right is better). Panel~(b) plots Sluice's real sampled \code{healthy\_mean\_cwnd} on origins~3--20 (green, steady at 7) versus \code{hot\_mean\_cwnd} on rate-limited origins~1--2 (red, braked to 1--2 across \code{Retry-After} cooldown bands).}
+  \label{fig:storm}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_latency_speedup.pdf}
+  \caption{\textbf{Sluice cuts healthy-origin tail latency (p95) by 1.6$\times$ to 6.2$\times$ over Stock Crawlee v4.} Bars show speedup ratio (\code{stock\_healthy\_p95 / candidate\_healthy\_p95}, higher is faster; Stock $= 1.0\times$). Eliminating cold TCP/CONNECT/TLS stalls cuts healthy p95 from 109.0~ms to 17.7~ms in \code{clean} and from 108.8~ms to 21.3~ms under 50-session thrash, while PR~\#4570 stays at 1.1$\times$ to 1.2$\times$.}
+  \label{fig:latency}
+\end{figure}
+
+\textbf{Real-internet fingerprint and multi-CDN verification.} Offline loopback tests prove transport physics but do not exercise OS root CA stores, public DNS, or production edge CDNs. Running \code{just verify-live} (\code{scripts/verify-live.mjs}) against \code{tls.peet.ws/api/all}~\cite{tlspeet} and eight diverse public origins confirms real-world HTTP/2 (\code{h2}) wire parity with zero errors and zero header warnings (Table~\ref{tab:live}).
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4.0pt}
+\renewcommand{\arraystretch}{1.16}
+\begin{tabularx}{\textwidth}{@{} >{\raggedright\arraybackslash}p{3.55cm} l c r >{\raggedright\arraybackslash}X @{}}
+\toprule
+{\sffamily\bfseries Real-Internet Target} & {\sffamily\bfseries Edge / CDN} & {\sffamily\bfseries Proto} & {\sffamily\bfseries Status / TTFB} & {\sffamily\bfseries Observed Wire Proof} \\
+\midrule
+\code{tls.peet.ws} (\code{chrome\_136}) & Public echo & \code{h2} & 200 & JA4 \code{t13d1516h2\_8daaf6152771\_d8a2da3f94cd}, \code{m,a,s,p}, \code{Sec-CH-UA: 136} \\
+\code{tls.peet.ws} (\code{firefox\_136}) & Public echo & \code{h2} & 200 & JA4 \code{t13d1717h2\_5b57614c22b0\_3cbfd9057e0d}, \code{m,p,a,s}, empty \code{Sec-CH-UA} \\
+\code{crawlee.dev}, \code{cloudflare.com} & Cloudflare & \code{h2} & 200 (249 / 61~ms) & 53.6~KB \& 1.36~MB decoded cleanly under \code{tlsProfiles: 'auto'} \\
+\code{docs.rs}, \code{nodejs.org} & Fastly & \code{h2} & 200 (164 / 101~ms) & 19.6~KB \& 512.4~KB via OS root CA store \\
+\code{github.com}, \code{wikipedia.org} & GitHub / WMF & \code{h2} & 200 (127 / 12~ms) & \code{robots.txt} fetched over H2 with zero header warnings \\
+\code{example.com} (\#1 $\to$ \#2), \code{httpbin} & IANA / HTTP & \code{h2} & 200 (13 $\to$ 14~ms) & Req~\#2 verified \code{reused=true}, \code{cold\_setup=0.0 ms}; gzip decoded \\
+\bottomrule
+\end{tabularx}
+\caption{\textbf{Live-internet verification via \code{just verify-live}.} Proves distinct real-world Chrome~136 vs.\ Firefox~136 JA4, Akamai HTTP/2 \code{SETTINGS} and pseudo-header order, coherent \code{User-Agent}/\code{Sec-CH-UA}, OS root CA trust, and warm HTTP/2 connection reuse across eight production CDNs.}
+\label{tab:live}
+\end{table}
+
+\textbf{Five-layer verification gate.} Beyond benchmarks, \code{just verify} enforces \code{cargo fmt}, \code{clippy -D warnings}, \code{tsc --noEmit}, 40 Rust unit/property/integration tests (including \code{proptest} AIMD bounds, forced ALPN-\code{h2} \code{GOAWAY} rollover, Origin-Aware P2C, and credential-distinguished lanes), 10 Node/Crawlee v4 Vitest suites (unmodified \code{HttpCrawler} and \code{CheerioCrawler}, 150~MiB \code{O(1)} streaming + 5~MiB abort, real \code{tough-cookie} \code{CookieJar}, public-suffix supercookie rejection, cookie-generation retirement race, HTTP~502 failover, and typed \code{SluiceTransportError} decoding), a pure-Rust example, and a cold zero-Rust/zero-Crawlee \code{npm pack} smoke test (3.5~MiB tarball). GitHub Actions Linux \code{x64} CI passes the entire suite green in under two minutes.
+
+% ----------------------------- 5. Related Work & Conclusion -----------------------------
+\FloatBarrier
+\section{Related Work, Scope Boundaries, and Conclusion}
+
+\begin{table}[ht]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{} >{\sffamily\bfseries\raggedright\arraybackslash}p{3.0cm} >{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}X @{}}
+\toprule
+{\sffamily\bfseries System} & {\sffamily\bfseries Core Mechanism} & {\sffamily\bfseries Key Difference in Sluice} \\
+\midrule
+\code{ImpitHttpClient}~\cite{impit} & Stateless Rust client + 10-slot LRU & Session-scoped active-pinned shards, Origin-Aware P2C, per-lane AIMD, L4--L7 guard. \\
+\code{got-scraping}~\cite{gotscraping} & Node HTTP/2 + header generator & Native BoringSSL JA4/H2 + O(1) Rust streaming + per-\code{(origin, proxy)} congestion control. \\
+\code{undici} / Node \code{fetch}~\cite{undici} & Fast JS/OpenSSL HTTP/1.1+2 pool & Browser-impersonated BoringSSL profiles, session coherence, WAF soft-block feedback. \\
+\code{wreq} / \code{curl-impersonate}~\cite{wreq,curlimp} & Low-level BoringSSL client library & Sluice builds the control plane (P2C, AIMD, session registry, N-API, Crawlee) atop \code{wreq}. \\
+Playwright / Camoufox~\cite{playwright} & Full headless browser runtime & Sluice is HTTP/TLS only ($\sim$50$\times$ lighter); pairs with browsers after JS token minting. \\
+\bottomrule
+\end{tabularx}
+\caption{\textbf{Positioning against existing Node.js and Rust scraping transports.}}
+\label{tab:related}
+\end{table}
+
+\textbf{Honest scope boundaries and operational trade-offs.} Four practical limits should guide adoption:
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.8pt,topsep=1.2pt]
+  \item \textbf{HTTP/TLS transport only.} Sluice does not execute JavaScript challenges (Cloudflare Turnstile, DataDome interstitials) and cannot rehabilitate burned datacentre IPs. Our loopback benchmarks prove networking physics, not closed-source WAF IP-reputation bypass.
+  \item \textbf{Session reuse vs.\ throwaway RAM cost.} Sharding BoringSSL \code{SSL\_CTX} and HTTP/2 pools per \code{(proxy, profile, session)} pays off clearly when sessions issue 10 to 500 requests, but uses more RAM than a shared pool on 1-request throwaway sessions (where \code{proxyMode: 'rotating'} is appropriate).
+  \item \textbf{Pre-release TLS substrate and cross-OS CI scope.} Sluice pins \code{wreq 6.0.0-rc.31} behind \code{substrate.rs} (isolated for clean upgrades, though pre-6.0 API churn remains possible) and splits opaque cold setup into 55/45 connect/TLS for display only (AIMD uses exact \code{origin\_ttfb\_ms}). Live tests have passed on macOS \code{arm64} and Ubuntu Linux \code{x64} glibc; \code{release.yml} adds Linux \code{arm64}, Alpine \code{musl} Docker smoke tests, and Windows \code{x64} upon release tagging.
+  \item \textbf{Commercial proxy vendors and built-in PSL scope.} Third-party residential proxy vendors were not tested live without paid credentials (modeled locally via authenticated CONNECT/SOCKS5 and credential-keyed routes). Built-in \code{SessionCookieJar} guards $\sim$60 common multi-label public suffixes; pass \code{tough-cookie} for full Mozilla PSL~\cite{psl} coverage.
+\end{enumerate}
+
+\textbf{Conclusion.} By unifying active-pinned BoringSSL connection pooling with Origin-Aware P2C routing, L4 to L7 browser coherence, zero-DOM soft-block detection, and per-\code{(origin, proxy)} AIMD pacing in one Rust core, Sluice cuts server TLS handshakes by 16.5$\times$ to 26.6$\times$ and raises healthy-domain goodput by 4.1$\times$ to 4.8$\times$ over stock Crawlee v4 while holding 0/0 wire fingerprint drift. Source code, reproducible loopback benchmarks, live verification scripts, and this paper are released under the Apache-2.0 licence at \href{https://github.com/Capataina/Sluice}{\code{github.com/Capataina/Sluice}}.
+
+% ----------------------------- References (Dedicated Final Page) -----------------------------
+\clearpage
+\begin{thebibliography}{99}
+\footnotesize
+\setlength{\itemsep}{2.1pt}
+\linespread{1.0}\selectfont
+
+\bibitem{crawlee} Apify Technologies. \emph{Crawlee v4: Web Scraping and Browser Automation Library for Node.js}. \url{https://crawlee.dev/}, 2025--2026.
+\bibitem{impit} Apify Technologies. \emph{Impit: Browser-Impersonating HTTP Client for Rust and Node.js}. \url{https://github.com/apify/impit}, 2025.
+\bibitem{crawlee4284} Apify Crawlee Issue \#4284. \emph{ImpitHttpClient fixed 10-entry LRU cache thrashing under multi-proxy sessions}. \url{https://github.com/apify/crawlee/issues/4284}, 2025.
+\bibitem{crawlee3833} Apify Crawlee Issue \#3833. \emph{Per-domain concurrency control and rate-limit isolation across heterogeneous origins}. \url{https://github.com/apify/crawlee/issues/3833}, 2025.
+\bibitem{crawlee4570} Ata Caner Cetinkaya. \emph{PR \#4570: Raise ImpitHttpClient default maxClientCacheSize to 256}. \url{https://github.com/apify/crawlee/pull/4570}, 2026.
+\bibitem{rfc9110} R.\ Fielding, M.\ Nottingham, J.\ Reschke. \emph{HTTP Semantics (RFC 9110), Section 10.2.3 Retry-After}. IETF, June 2022.
+\bibitem{rfc9113} M.\ Thomson, C.\ Benfield. \emph{HTTP/2 (RFC 9113), Sections 3.4, 6.5 SETTINGS, 6.8 GOAWAY, 6.9 WINDOW\_UPDATE}. IETF, June 2022.
+\bibitem{rfc6265} A.\ Barth. \emph{HTTP State Management Mechanism (RFC 6265)}. IETF, April 2011.
+\bibitem{rfc1929} M.\ Leech. \emph{Username/Password Authentication for SOCKS V5 (RFC 1929)}. IETF, March 1996.
+\bibitem{jacobson} V.\ Jacobson. \emph{Congestion Avoidance and Control}. ACM SIGCOMM Computer Communication Review, 18(4):314--329, 1988.
+\bibitem{chiujain} D.-M.\ Chiu and R.\ Jain. \emph{Analysis of the Increase and Decrease Algorithms for Congestion Avoidance in Computer Networks}. Computer Networks and ISDN Systems, 17(1):1--14, 1989.
+\bibitem{p2c} M.\ Mitzenmacher. \emph{The Power of Two Choices in Randomized Load Balancing}. IEEE Transactions on Parallel and Distributed Systems, 12(10):1094--1104, 2001.
+\bibitem{ja4} J.\ Althouse. \emph{JA4+ Network Fingerprinting Specification}. FoxIO, \url{https://github.com/FoxIO-LLC/ja4}, 2023--2025.
+\bibitem{akamai_h2} M.\ Shuster et al. \emph{Passive Fingerprinting of HTTP/2 Clients}. Akamai Technologies White Paper, Black Hat EU, 2017.
+\bibitem{boringssl} Google. \emph{BoringSSL: Fork of OpenSSL Designed to Meet Chrome's Needs}. \url{https://boringssl.googlesource.com/boringssl/}, 2025.
+\bibitem{wreq} 0x676e67. \emph{wreq and wreq-util: Ergonomic Rust HTTP Client with BoringSSL TLS and HTTP/2 Impersonation}. \url{https://github.com/0x676e67/wreq}, 2025--2026.
+\bibitem{napirs} L.\ Brooking et al. \emph{NAPI-RS v3: Framework for Building Pre-Compiled Node.js Addons in Rust}. \url{https://napi.rs/}, 2025.
+\bibitem{tokio} Tokio Contributors. \emph{Tokio: Asynchronous Runtime for Rust}. \url{https://tokio.rs/}, 2025.
+\bibitem{hyper} S.\ McArthur et al. \emph{hyper v1: Protective and Efficient HTTP Library for Rust}. \url{https://hyper.rs/}, 2025.
+\bibitem{rustls} J.\ Birr-Pixton et al. \emph{rustls: Modern TLS Library in Rust}. \url{https://github.com/rustls/rustls}, 2025.
+\bibitem{hdrhistogram} G.\ Tene. \emph{HdrHistogram: High Dynamic Range Histogram for Latency Measurement}. \url{https://hdrhistogram.org/}, 2014--2025.
+\bibitem{gotscraping} Apify Technologies. \emph{got-scraping: Browser-Like HTTP Request Library for Node.js}. \url{https://github.com/apify/got-scraping}, 2024.
+\bibitem{undici} M.\ Collina et al. \emph{Undici: An HTTP/1.1 and HTTP/2 Client Written From Scratch for Node.js}. \url{https://undici.nodejs.org/}, 2025.
+\bibitem{curlimp} L.\ T.\ et al. \emph{curl-impersonate: Special Build of curl That Impersonates Chrome and Firefox TLS/HTTP2 Handshakes}. \url{https://github.com/lwthiker/curl-impersonate}, 2024.
+\bibitem{playwright} Microsoft. \emph{Playwright: Reliable End-to-End Browser Automation}. \url{https://playwright.dev/}, 2025.
+\bibitem{toughcookie} Salesforce / tough-cookie Contributors. \emph{tough-cookie: RFC 6265 Cookies and CookieJar for Node.js}. \url{https://github.com/salesforce/tough-cookie}, 2025.
+\bibitem{psl} Mozilla Foundation. \emph{Public Suffix List}. \url{https://publicsuffix.org/}, 2025.
+\bibitem{tlspeet} Peet. \emph{tls.peet.ws: Live TLS JA4 and HTTP/2 Akamai Fingerprint Inspector}. \url{https://tls.peet.ws/api/all}, 2025.
+
+\end{thebibliography}
+
+\end{document}

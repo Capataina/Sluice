@@ -47,6 +47,11 @@ verify-live: build
 verify-bundle:
     node results/schema/validate-bundle.mjs results/v1.0-research-bundle.json
 
+# Build reproducible vector figures and compile paper/sluice.pdf via Tectonic
+paper:
+    uv run paper/generate_figures.py
+    tectonic paper/sluice.tex
+
 # Launch local 4-panel trace & benchmark viewer (prints free-port URL + PID)
 view:
     node benchmarks/serve-viewer.mjs
