@@ -1,0 +1,19 @@
+{
+  "name": "sluice-integration-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@crawlee/http": "^4.0.0",
+    "@crawlee/impit-client": "^4.0.0",
+    "tough-cookie": "^6.1.0",
+    "sluice-http": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}

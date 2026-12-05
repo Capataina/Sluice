@@ -1,0 +1,12 @@
+{
+  "name": "sluice-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:native": "pnpm --filter sluice-http run build:native",
+    "build": "pnpm --filter sluice-http run build",
+    "test": "pnpm --filter sluice-integration-tests run test",
+    "test:compat": "pnpm --filter sluice-crawlee-compat run test",
+    "typecheck": "pnpm --filter sluice-http run typecheck"
+  }
+}

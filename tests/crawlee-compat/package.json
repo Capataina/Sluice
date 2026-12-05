@@ -1,0 +1,20 @@
+{
+  "name": "sluice-crawlee-compat",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@crawlee/cheerio": "^4.0.0",
+    "@crawlee/http": "^4.0.0",
+    "@crawlee/http-client": "^4.0.0",
+    "tough-cookie": "^6.1.0",
+    "sluice-http": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}

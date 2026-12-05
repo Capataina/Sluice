@@ -7,9 +7,14 @@
 node_modules/
 dist/
 *.node
+packages/sluice-http/native/
+storage/
 .pnpm-store/
 
 # Local overlays & scratch
+results/v*-standard-*/
+results/v*-quick-*/
+results/v*-full-*/
 README.local.md
 .DS_Store
 *.swp

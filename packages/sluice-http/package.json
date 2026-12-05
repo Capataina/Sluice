@@ -1,0 +1,51 @@
+{
+  "name": "sluice-http",
+  "version": "1.0.0",
+  "description": "Adaptive TLS-Pool & Session-Coherent Proxy Multiplexer — drop-in native Rust transport for Crawlee v4",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./fetch": {
+      "types": "./dist/fetch.d.ts",
+      "import": "./dist/fetch.js"
+    }
+  },
+  "files": [
+    "dist",
+    "native"
+  ],
+  "scripts": {
+    "build:native": "napi build --platform --release --manifest-path ../../crates/sluice-napi/Cargo.toml --output-dir ./native --js index.cjs --dts index.d.ts",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "pnpm run build:native && pnpm run build:ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "peerDependencies": {
+    "@crawlee/http-client": "^4.0.0",
+    "@crawlee/types": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@crawlee/http-client": {
+      "optional": true
+    },
+    "@crawlee/types": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@crawlee/http-client": "^4.0.0",
+    "@crawlee/types": "^4.0.0",
+    "@napi-rs/cli": "^3.11.1",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "license": "Apache-2.0"
+}
