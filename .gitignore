@@ -8,6 +8,7 @@ node_modules/
 dist/
 *.node
 packages/sluice-http/native/
+release-dist/
 storage/
 .pnpm-store/
 

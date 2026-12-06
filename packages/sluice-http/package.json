@@ -1,6 +1,6 @@
 {
   "name": "@capataina/sluice",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Adaptive Session-Coherent TLS Pool & Congestion-Controlled Proxy Multiplexer — native Rust BoringSSL fetch() and Crawlee v4 transport",
   "type": "module",
   "main": "./dist/index.js",
