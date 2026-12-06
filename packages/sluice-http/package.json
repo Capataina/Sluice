@@ -36,7 +36,8 @@
     "url": "https://github.com/Capataina/Sluice.git",
     "directory": "packages/sluice-http"
   },
-  "homepage": "https://github.com/Capataina/Sluice#readme",
+  "homepage": "https://capataina.dev/sluice/",
+  "author": "Ata Caner Cetinkaya <ata02caner@gmail.com> (https://capataina.dev)",
   "bugs": {
     "url": "https://github.com/Capataina/Sluice/issues"
   },

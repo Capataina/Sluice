@@ -1,5 +1,6 @@
 # Sluice — Adaptive Session-Coherent TLS Pool & Congestion-Controlled Proxy Multiplexer
 
+[![Interactive Lab](https://img.shields.io/badge/Interactive_Lab-capataina.dev%2Fsluice-d9383a.svg)](https://capataina.dev/sluice/)
 [![npm](https://img.shields.io/npm/v/@capataina/sluice.svg?color=cb3837)](https://www.npmjs.com/package/@capataina/sluice)
 [![CI (Linux x64)](https://github.com/Capataina/Sluice/actions/workflows/ci.yml/badge.svg)](https://github.com/Capataina/Sluice/actions/workflows/ci.yml)
 [![White Paper](https://img.shields.io/badge/White_Paper-PDF-1A73E8.svg)](paper/sluice.pdf)
@@ -7,7 +8,7 @@
 
 > **Drop-in native Rust BoringSSL (`napi-rs` v3) `fetch()` and Crawlee v4 transport (`@capataina/sluice`) — zero TLS thrashing, Origin-Aware P2C proxy routing, L4–L7 browser coherence, and per-`(origin, proxy)` AIMD pacing.**
 
-**[Read the Technical White Paper (`paper/sluice.pdf`)](paper/sluice.pdf)** — 9-page reproducible report covering proxy-tunnel wire mechanics, L4–L7 fingerprinting, system architecture, 3-repeat multi-proxy benchmarks, and live-internet multi-CDN verification (rebuild with `just paper`).
+**[Explore the Interactive Crawl Simulator & Benchmark Lab (`capataina.dev/sluice`)](https://capataina.dev/sluice/)** · **[Read the Technical White Paper (`paper/sluice.pdf`)](paper/sluice.pdf)** — live multi-proxy simulator, 3-stopwatch waterfall, L4–L7 JA4 coherence sandbox, and 9-page reproducible Apple M5 benchmark report (rebuild paper with `just paper`).
 
 Hand Sluice your URLs and proxy pool and it handles the transport physics automatically: warm HTTP/2 BoringSSL tunnels per session, realistic weighted Chrome/Safari/Firefox/Edge browser fingerprints with matching `User-Agent` and `Sec-CH-UA*` headers, Origin-Aware Power-of-Two-Choices (P2C) routing that steers around per-website blocks without burning healthy proxies, and surgical per-`(origin, proxy)` AIMD pacing on `429`, `503`, origin tarpits, and WAF soft-blocks.
 
